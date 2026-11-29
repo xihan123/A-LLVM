@@ -187,6 +187,11 @@ int __wrap_mprotect(void* data, size_t length, int protection) {
   int result;
   if (protection == PROT_READ) {
     require(!mapping.readonly && !mapping.published && mapping.capacity < length, "bad-read-only-transition");
+    const size_t payload = mapping.region->encoding == 1 ? ScopedBytes : ScopedWords * 2;
+    require(payload <= mapping.capacity, "bad-fixture-payload-size");
+    for (size_t i = payload; i < length; ++i)
+      require(mapping.data[i] == 0, "unpublished-tail-not-zero");
+    std::printf("unpublished-tail-zero bytes=%zu payload=%zu\n", length - payload, payload);
     std::memset(mapping.data + mapping.capacity, 0xa7, length - mapping.capacity);
     require(mapping.data[length - 1] == 0xa7, "padding-prefill-failed");
     std::printf("padding-nonzero bytes=%zu last=%u\n", length - mapping.capacity, mapping.data[length - 1]);

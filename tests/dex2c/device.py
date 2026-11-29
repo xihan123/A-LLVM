@@ -49,9 +49,9 @@ def expected_codes(label, segmented, verified):
     return [127]
 
 
-def negative_command(device, target, token):
+def negative_command(device, target, token, main_class="sample.Run"):
     child = ["/system/bin/app_process", "-Xcheck:jni",
-             "-Djava.library.path=" + target + "!/lib/arm64-v8a", "/system/bin", "sample.Run"]
+             "-Djava.library.path=" + target + "!/lib/arm64-v8a", "/system/bin", main_class]
     launch_failed = "printf '%s\\n' " + shlex.quote(token + ":LAUNCH_FAILED") + " >&2"
     # The EXIT trap must be installed in the same subshell as exec. Successful exec replaces it.
     shell = ("if [ ! -x /system/bin/app_process ]; then " + launch_failed + "; exit 0; fi\n" +
@@ -82,9 +82,9 @@ def negative_status(execution, token, codes):
     return ("expected-exit-signature" if actual in codes else "unexpected-exit"), actual
 
 
-def negative_case(device, file, target, codes, report, report_path):
+def negative_case(device, file, target, codes, report, report_path, main_class="sample.Run"):
     token = "DEX2C_" + uuid.uuid4().hex
-    command, child = negative_command(device, target, token)
+    command, child = negative_command(device, target, token, main_class)
     row = {"mode": file.stem, "rejected": False, "status": "preparing", "expectedCodes": codes,
            "exitCode": None, "startedAt": utc_now(), "protocolToken": token,
            "childArgv": child, "environment": {"CLASSPATH": target}, "remoteApk": target,
@@ -275,27 +275,46 @@ def exercise(args, report, report_path):
             changed_library = bytearray(library)
             changed_library[image_offset+384:image_offset+416] = hashlib.sha256(blob).digest()
             negatives.append(signed_apk(label, changed_library, args.fixtures / "test.jks", blob))
-        for label, offset in (("index-aead", 16), ("segment-aead", len(segments)-1)):
-            changed = bytearray(segments); changed[offset] ^= 1
-            repinned(label, changed)
+        changed = bytearray(segments); changed[16] ^= 1
+        repinned("index-aead", changed)
+        blocks = [qseg.ENTRY.unpack(original[pos:pos+64]) for pos in range(0, directory_size, 64)]
+        # The main path may never read the last lazy segment; corrupt every ciphertext.
+        changed = bytearray(segments)
+        for entry in blocks:
+            changed[entry[3]] ^= 1
+        report["segmentAeadBlocks"] = [{"ordinal": ordinal, "id": entry[0].hex(), "kind": entry[1], "chunk": entry[2]}
+                                       for ordinal, entry in enumerate(blocks)]
+        repinned("segment-aead", changed)
+        raw_blocks = [entry for entry in blocks if entry[1] == 1 and entry[7] == 0]
+        if raw_blocks:
+            changed = bytearray(segments)
+            for entry in raw_blocks:
+                changed[entry[3]] ^= 1
+            report["rawVmAeadBlocks"] = [{"id": entry[0].hex(), "chunk": entry[2]} for entry in raw_blocks]
+            repinned("raw-vm-aead", changed)
         for field, value in ((16, 3), (20, 1), (24, 0xffffffff), (32, 0xffffffff), (36, 1), (40, 2)):
             changed = bytearray(original); struct.pack_into("<I", changed, field, value)
             ciphertext, tag = qseg.encrypt(index_key, bytes(12), index_aad, changed)
             repinned("authenticated-index-"+str(field), segments[:16]+ciphertext+tag+segments[32+directory_size:])
+        # A lazy fixture may never access the first compressed record in the directory.
+        directory = bytearray(original)
+        changed = bytearray(segments)
+        compressed_blocks = []
         for ordinal in range(directory_size // qseg.ENTRY.size):
             entry = original[ordinal*64:(ordinal+1)*64]
             identity, kind, chunk, offset, stored, plain, total, codec, order, tag = qseg.ENTRY.unpack(entry)
             if codec == 1:
                 key = qseg.segment_key(root, header, identity, kind, chunk)
                 ciphertext, tag = qseg.encrypt(key, bytes(12), header[24:40]+entry[:48], bytes([255])*stored)
-                directory = bytearray(original); directory[ordinal*64+48:ordinal*64+64] = tag
-                encrypted_index, index_tag = qseg.encrypt(index_key, bytes(12), index_aad, directory)
-                changed = bytearray(segments); changed[16:32+directory_size] = encrypted_index+index_tag
+                directory[ordinal*64+48:ordinal*64+64] = tag
                 changed[offset:offset+stored] = ciphertext
-                repinned("authenticated-invalid-deflate", changed)
-                break
-        else:
+                compressed_blocks.append({"ordinal": ordinal, "id": identity.hex(), "kind": kind, "chunk": chunk})
+        if not compressed_blocks:
             raise AssertionError("Fixture lacks a compressed block for negative coverage")
+        encrypted_index, index_tag = qseg.encrypt(index_key, bytes(12), index_aad, directory)
+        changed[16:32+directory_size] = encrypted_index+index_tag
+        report["invalidDeflateBlocks"] = compressed_blocks
+        repinned("authenticated-invalid-deflate", changed)
     elif json.loads((args.fixtures / "native/protection.json").read_text())["vmpMethods"]:
         ir=(args.fixtures / "native/protected.ll").read_text()
         encoded=re.search(r'^@gv_code_seg_d2c_\w+ = .*? c"([^"\n]+)"',ir,re.M).group(1)
@@ -336,10 +355,13 @@ def exercise(args, report, report_path):
             changed[pos+cse.HEADER:pos+total]=alternate[pos+cse.HEADER:pos+total]
         negatives.append(signed_apk('cross-build-cse-records',changed,args.fixtures / 'test.jks'))
     report["negativeCases"] = [{"mode": file.stem, "expectedCodes": expected_codes(
-        file.stem, segments is not None, receipt.get("apkSignatureVerification", False))} for file in negatives]
+        file.stem, segments is not None, receipt.get("apkSignatureVerification", False)),
+        "main": manifest.get("rawVmAeadMain", "sample.Run") if file.stem == "raw-vm-aead" else "sample.Run"}
+        for file in negatives]
     save_report(report_path, report)
     for file, contract in zip(negatives, report["negativeCases"]):
-        negative_case(device, file, remote + "/" + file.name, contract["expectedCodes"], report, report_path)
+        negative_case(device, file, remote + "/" + file.name, contract["expectedCodes"], report, report_path,
+                      contract["main"])
         print("[ok] rejected",file.stem,flush=True)
     report.update(sdk=run([*device, "shell", "getprop", "ro.build.version.sdk"]),
                   pageSize=run([*device, "shell", "getconf", "PAGESIZE"]))

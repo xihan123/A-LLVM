@@ -242,6 +242,7 @@ bool verify(ReadAt read, void* context, uint64_t size, const uint8_t expected[32
   if (f.v2.n && !signer(f, f.v2, false, expected, api, computed, ready, error)) return false;
   Result output{}; std::memcpy(output.certificate, expected, 32);
   output.schemes = (f.v2.n ? 2u : 0u) | (f.v3.n ? 4u : 0u);
+  output.signedContentEnd = f.start;
   result = output; error = Error::None; return true;
 }
 const char* errorName(Error error) {

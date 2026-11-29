@@ -41,14 +41,13 @@ int frame_reentrant(int depth, int *parent, int (*bounce)(int, int *)) {
   int child = depth ? bounce(depth - 1, &value) : 0;
   return value + child;
 }
-FrameWords frame_make(uint64_t seed) {
+// Keep the four scalar sret writes at O2 without requiring volatile semantics.
+__attribute__((optnone)) FrameWords frame_make(uint64_t seed) {
   FrameWords result;
-  // Keep scalar stores at O2: vector instructions are outside VMP eligibility.
-  volatile FrameWords *out = &result;
-  out->a = seed + 1;
-  out->b = seed + 2;
-  out->c = seed + 3;
-  out->d = seed + 4;
+  result.a = seed + 1;
+  result.b = seed + 2;
+  result.c = seed + 3;
+  result.d = seed + 4;
   return result;
 }
 uint64_t frame_sret(uint64_t seed) {

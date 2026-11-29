@@ -28,7 +28,7 @@ public final class StringDeviceFixtures {
                 jar.putNextEntry(new JarEntry(classes.relativize(path).toString().replace('\\','/')));Files.copy(path,jar);jar.closeEntry();
             }
         }
-        Files.writeString(out.resolve("inputs.json"),"{\"mains\":[\"sample.Run\",\"kfixture.FixtureKt\"],\"baseline\":["+Transformer.json(original.toString())+","+Transformer.json(kotlin.toString())
+        Files.writeString(out.resolve("inputs.json"),"{\"mains\":[\"sample.Run\",\"kfixture.FixtureKt\"],\"rawVmAeadMain\":\"kfixture.FixtureKt\",\"baseline\":["+Transformer.json(original.toString())+","+Transformer.json(kotlin.toString())
             +"],\"protected\":["+Transformer.json(generated.resolve("classes.jar").toString())+"],\"common\":["+Transformer.json(location(kotlin.Unit.class).toString())+"]}\n");
         System.out.println("String device fixtures: "+out);
     }

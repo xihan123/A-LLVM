@@ -4,6 +4,9 @@
 `verifyApkSignature` 继续默认关闭，由接入方显式开启。历史 `0.1.9 / p16` 保留为对照。
 设备验收边界和发布顺序见 [发布记录](../dex2c/RELEASE_0.1.12.md)。
 
+当前改动和验证范围见 [p32 记录](../docs/P32_CANDIDATE.md)。
+下文 p37/p45 为旧实验编号，显式 APK 完整复查和来源绑定均已纳入 p32。
+
 ## 接入
 
 ```kotlin
@@ -36,7 +39,8 @@ AGP 的多个独立 APK 输出分别检查；手动调用 `scripts/verify_dex2c_
 - 明确拒绝 v1-only、多签名者、轮换、v3.1、未知签名算法、ZIP64/多卷、重复签名块和畸形长度。
   签名块上限 16 MiB；单安装目录上限 128 个 APK；APK 文件大小须小于 4 GiB。
 - 内容摘要按 Android 的三个区域和 1 MiB 分块计算，包含中央目录、EOCD 以及 EOCD 中央目录偏移修正。
-  同一次核验复用 SHA-256/512 内容摘要；同一 DSO 生命周期内不重复完整扫描已核验 APK。
+  同一次核验复用 SHA-256/512 内容摘要；普通缓存入口不重复完整扫描已核验 APK。
+  p37 的显式复查重新运行签名和内容摘要校验，不复用上次完整扫描的结论。
 - 证书身份是完整 DER 的固定摘要。仅从被固定的 DER 提取 SPKI，不把证书自身签名算法、日期或颁发机构
   当作 APK 身份判断。因此可支持使用旧证书算法、但 APK 使用受支持算法签名的应用。
 - Android 允许 signed-data 属性后存在扩展字节；这些字节仍全部参与签名验证。
@@ -61,6 +65,47 @@ Mbed TLS `3.6.7` 固定为提交 `068ff080b369adfac81509f9b57b2afabaf82dc5`，�
    APK、解压 SO 和安装目录保留 fd/快照；复用时检查 inode、大小、mtime/ctime，检测替换、修改与新增 split。
 5. `ndkp_verified_apk` 返回借用的 APK fd，所有权属于 DSO，卸载时关闭。调用方不得关闭它。
    不保存派生解密密钥。`ndkp_certbind_mix` 的 C ABI 保持不变。
+
+## p37 显式完整复查
+
+hidden `ndkp_recheck_apk()` 与普通入口共用互斥锁和线程重入守卫。它首先核对保留的文件身份，
+再通过 Raw/Posix 两条路径重新打开当前来源，检查路径仍指向原 APK、解压 SO 和安装目录。
+新增的来源路径复查打开使用 `O_NOFOLLOW | O_NONBLOCK`；路径变成 FIFO 时不等待 writer，身份不符即失败。
+随后对全部已保留 base/split APK 重新执行真实 v2/v3 验签与内容摘要校验，解压加载也重新比较
+磁盘 SO 与签名 ZIP 的 STORED/DEFLATE 条目。扫描结束再次核对整个文件集合及当前路径。
+复查同步持有本 DSO 的 APK 状态锁，期间普通缓存调用也可能等待；没有后台扫描或持续监控。
+
+`ndkp_cse_recheck_module_v1`、`ndkp_cse_recheck_image_v1` 和 `ndkp_qseg_recheck` 在完整 APK 验签
+开启时接入这个入口。image 复查在整个模块循环之后扫描 APK 一次；模块注册不额外扫描，
+QSEG 的已初始化缓存也不能跳过显式扫描。普通字符串访问仍走 fd/stat 快路径。
+零 pool TU 的优先级 103 构造函数与显式 image 检查点共用 guard，因此每个此类构造函数会增加
+一次完整 APK 集合扫描。成本随 APK 集合大小增长，应在实际应用上选择检查点频率。
+QSEG 还会在本身的状态锁内等待这次扫描，因此并发 get/acquire/release 可能被阻塞。
+101 的初次验签和每个零 pool TU 的 103 复查分别扫描，不能概括为启动只验一次或低成本。
+
+## p45 映射来源绑定与复验
+
+LSPosed 模块在宿主进程中运行时，来源始终由本 DSO 隐藏 anchor 的 `/proc/self/maps` 映射确定，
+不按进程包名、PackageManager 签名或宿主身份拒绝模块。直接 APK 映射会把 anchor 的绝对 APK
+文件偏移绑定到当前 ABI 下唯一包含该偏移的 `lib/<abi>/*.so` STORED ZIP 条目；条目的 local
+header、名称、extra 和数据都必须在 v2/v3 签名内容边界之内。随后从该签名条目读取有界 ELF
+program header，要求 anchor 偏移落在可读可执行 `PT_LOAD` 的实际 `p_filesz` 内。
+
+解压加载仍先将磁盘 SO 与签名 APK 中唯一匹配的 STORED 或 DEFLATE 条目逐字节比较，再用同一
+ELF anchor 检查绑定库文件偏移。未知缓存路径、memfd、歧义来源和签名内容边界外的数据继续失败。
+当前 ABI 匹配 arm64-v8a、armeabi-v7a、x86_64 或 x86；ZIP64 继续不支持。
+
+初始化和每次显式完整复查前后都以 Raw 与 Posix 重新读取 anchor 映射。两条路径须在映射路径、
+设备/inode、权限和 anchor 处计算得到的绝对文件偏移上相符；VMA 起止地址不参与比较，因此
+同一文件映射的合法分割可继续通过。复查仍重新验签所有保留 APK 并重新计算内容摘要。
+
+anchor 来源绑定只证明 anchor 所在文件字节由签名 APK 条目覆盖，且它位于该 ELF 的 RX 文件段；
+不证明同一库的所有 PT_LOAD 都来自该条目，不阻止进程内 COW 改写，也不替代 CSE 自身的 RX
+完整性检查。它不建立全进程映射清单，也不解决同进程任意写或内核控制。
+
+状态固定于本 DSO 生命周期内的安装文件集合。移动祖先目录、替换原路径、安装升级或新增 split
+均不自动接受新快照；应重启进程或重新加载 DSO，使映射和已验证集合同时更新。
+此入口要求同步 runtime/header 并重新编译链接；原返回借用 fd 的 ABI 和验签算法不变。
 
 失败执行 `exit_group(127)`，不发布可用证书/解密状态。在 LSPosed 中也会终止所在宿主进程。
 关闭开关时仍使用旧的“提取证书并绑定”行为，后者不是完整 APK 验签。

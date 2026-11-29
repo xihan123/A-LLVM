@@ -18,5 +18,8 @@
 #define MBEDTLS_PKCS1_V21
 #define MBEDTLS_RSA_C
 #define MBEDTLS_SHA256_C
+#if defined(__ANDROID__) && defined(__aarch64__)
+#define MBEDTLS_SHA256_USE_ARMV8_A_CRYPTO_IF_PRESENT
+#endif
 #define MBEDTLS_SHA512_C
 #endif

@@ -117,7 +117,8 @@ public final class NativeCompiler {
         if(verifyApkSignature)objects.addAll(ApkVerifierBuild.compile(common,runtime,output,runtimeCache,runtimeKey));
         if(!allNativeSymbols.isEmpty()) {
             Path nativeIr=output.resolve("native.ll"),nativeObject=output.resolve("native.o");
-            run(command(segmentFlags(hardened,segmented,output.resolve("staging/native"),stages),"-Oz","-S","-emit-llvm",generated.resolve("native.cpp").toString(),"-o",nativeIr.toString()),output.resolve("native.log"));
+            List<String> nativeFlags=stringSymbols.isEmpty()?hardened:command(hardened,"-mllvm","-irobf-cse-phi-edges","-mllvm","-switch-to-lookup=false");
+            run(command(segmentFlags(nativeFlags,segmented,output.resolve("staging/native"),stages),"-Oz","-S","-emit-llvm",generated.resolve("native.cpp").toString(),"-o",nativeIr.toString()),output.resolve("native.log"));
             verifyNativeIr(Files.readString(nativeIr),allNativeSymbols);
             if(!stringSymbols.isEmpty())verifyStringIr(Files.readString(nativeIr),stringCount);
             String nativeIrHash=hash(nativeIr);
@@ -374,15 +375,55 @@ public final class NativeCompiler {
     }
     static void verifyStringIr(String ir,int count) {
         verifyCseIr(ir);
-        // Each generated UTF-16 record has a named global; CSE must remove its plaintext initializer.
-        if(Pattern.compile("(?m)^@[^\\n]*ndkp_string_[0-9]+[^\\n]*constant[^\\n]*\\[[0-9]+ x i16]").matcher(ir).find())
-            throw new IllegalStateException("strings: plaintext UTF-16 record survived CSE");
+        // Each generated record has a named global; CSE must remove its plaintext initializer.
+        if(Pattern.compile("(?m)^@[^\\n]*ndkp_string_[0-9]+[^\\n]*constant[^\\n]*\\[[0-9]+ x i(?:8|16)]").matcher(ir).find())
+            throw new IllegalStateException("strings: plaintext record survived CSE");
         if(count<=0)throw new IllegalStateException("strings: invalid record count");
         Set<Integer> records=new HashSet<>();
         Set<String> decoded=new HashSet<>();
         Matcher calls=Pattern.compile("call void @ndkp_decrypt_string_[0-9a-f]+\\(ptr @(dec[0-9a-f]+_[^ ,\\n]*ndkp_string_[0-9]+)[,)]").matcher(ir);
         while(calls.find())decoded.add(calls.group(1));
-        Matcher buffers=Pattern.compile("(?m)^@(dec[0-9a-f]+_[^ \\n]*ndkp_string_([0-9]+)) = private global \\[[0-9]+ x i16] zeroinitializer").matcher(ir);
+        if(ir.contains("@ndkp_decrypt_string_hardened(")) {
+            IrIndex index=new IrIndex(ir);
+            Matcher shared=Pattern.compile("(?m)call void @ndkp_decrypt_string_hardened\\(ptr @(dec([0-9a-f]+)_[^ ,\\n]*ndkp_string_[0-9]+), ptr @([^ ,\\n]+), ([^\\n]*)\\)(?: #[0-9]+)?$").matcher(ir);
+            while(shared.find()) {
+                String buffer=shared.group(1),state=shared.group(3),arguments=shared.group(4);
+                if(!state.equals("dec_status_"+buffer.substring(3)) ||
+                        !index.globals.getOrDefault(state,"").startsWith("private global i32 0,"))
+                    throw new IllegalStateException("strings: shared decode state differs from record buffer");
+                int ordinal=Integer.parseUnsignedInt(shared.group(2),16);
+                if(index.globals.containsKey("ndkp_cse_v1_regions")) {
+                    Matcher region=Pattern.compile("ptr getelementptr inbounds \\(\\[[0-9]+ x \\{ i32, i32, i32 }], ptr @ndkp_cse_v1_regions, i32 0, i32 ([0-9]+)\\)").matcher(arguments);
+                    if(arguments.equals("ptr @ndkp_cse_v1_regions") ? ordinal!=0 :
+                            !region.matches() || Integer.parseInt(region.group(1))!=ordinal)
+                        throw new IllegalStateException("strings: shared decode region differs from record buffer");
+                } else {
+                    Matcher segment=Pattern.compile("ptr @([A-Za-z0-9_.$]+), i32 ([0-9]+), i32 ([0-9]+), i32 ([12])").matcher(arguments);
+                    Matcher storage=Pattern.compile("private global \\[([0-9]+) x i(8|16)] zeroinitializer.*").matcher(index.globals.getOrDefault(buffer,""));
+                    if(!segment.matches() || !storage.matches() ||
+                            Integer.parseInt(segment.group(4))!=Integer.parseInt(storage.group(2))/8 ||
+                            Long.parseLong(segment.group(3))!=Long.parseLong(segment.group(4))*Long.parseLong(storage.group(1)) ||
+                            !index.globals.getOrDefault(segment.group(1),"").contains("section \".text.ndkp.qseg.refs\""))
+                        throw new IllegalStateException("strings: invalid shared segmented decode arguments");
+                    Matcher descriptor=Pattern.compile("private constant \\[24 x i8] c\"([^\"]*)\".*").matcher(index.globals.get(segment.group(1)));
+                    if(!descriptor.matches())throw new IllegalStateException("strings: invalid shared segment descriptor");
+                    ByteArrayOutputStream bytes=new ByteArrayOutputStream();String encoded=descriptor.group(1);
+                    for(int i=0;i<encoded.length();i++) {
+                        char c=encoded.charAt(i);
+                        if(c!='\\')bytes.write(c);
+                        else if(encoded.charAt(i+1)=='\\'){bytes.write('\\');i++;}
+                        else {bytes.write(Integer.parseInt(encoded.substring(i+1,i+3),16));i+=2;}
+                    }
+                    if(bytes.size()!=24)throw new IllegalStateException("strings: invalid shared segment descriptor size");
+                    var fields=java.nio.ByteBuffer.wrap(bytes.toByteArray()).order(java.nio.ByteOrder.LITTLE_ENDIAN);
+                    long size=Integer.toUnsignedLong(fields.getInt(16)),offset=Long.parseLong(segment.group(2));
+                    if(fields.getInt(20)!=2 || offset>size || Long.parseLong(segment.group(3))>size-offset)
+                        throw new IllegalStateException("strings: shared segment copy exceeds authenticated descriptor");
+                }
+                decoded.add(buffer);
+            }
+        }
+        Matcher buffers=Pattern.compile("(?m)^@(dec[0-9a-f]+_[^ \\n]*ndkp_string_([0-9]+)) = private global \\[[0-9]+ x i(?:8|16)] zeroinitializer").matcher(ir);
         while(buffers.find()) {
             int id=Integer.parseInt(buffers.group(2));
             if(!records.add(id) || !decoded.contains(buffers.group(1)))

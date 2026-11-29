@@ -71,9 +71,14 @@ public final class Transformer {
             if(Selector.find(bridgeOwner,key.bridge(),descriptor)!=null)throw Selector.error(key,"native bridge name collision");
             bridgeOwner.methods.add(new MethodNode((bridgeOwner==owner?ACC_PRIVATE:0)|ACC_STATIC|ACC_NATIVE|ACC_SYNTHETIC,key.bridge(),descriptor,null,null));
             bridges.put(key,new MethodKey(bridgeOwner.name,key.bridge(),descriptor));
-            replace(bridgeOwner,method,key,descriptor,library,runtime);
             keep.add("-keep,includedescriptorclasses class "+bridgeOwner.name.replace('/','.')+" { native <methods>; }");
             changed.add(owner.name);
+        }
+        resolverTypes.forEach((owner,types)->types.removeIf(type->type.equals(owner)||RuntimeLayout.BOOTSTRAP_TYPES.contains(type)));
+        for(var entry:bridges.entrySet()) {
+            MethodKey key=entry.getKey(),bridge=entry.getValue();
+            replace(classes.get(bridge.owner()),selector.method(key),key,bridge.descriptor(),library,runtime,
+                    resolverTypes.get(bridge.owner()).isEmpty()?null:RuntimeLayout.resolver(bridge.owner()));
         }
         strings.extract(classes,changed,selector.selected.keySet());
         strings.install(classes,changed,keep);
@@ -106,6 +111,7 @@ public final class Transformer {
         if(selector.selected.keySet().stream().anyMatch(key -> Selector.annotation(classes.get(key.owner()).visibleAnnotations,"Lkotlin/Metadata;")!=null))
             keep.add("-keep class kotlin.Metadata { *; }");
         for(var entry:resolverTypes.entrySet()) {
+            if(entry.getValue().isEmpty())continue;
             ClassNode owner=classes.get(entry.getKey());
             String resolver=RuntimeLayout.resolver(owner.name);
             if(Selector.find(owner,resolver,"(I)Ljava/lang/Class;")!=null)
@@ -207,7 +213,7 @@ public final class Transformer {
                 for(AbstractInsnNode instruction:wrapper.instructions) {
                     int op=instruction.getOpcode();
                     if(instruction instanceof MethodInsnNode call)calls.add(call);
-                    if(op>=0 && op!=LDC && !(op>=ILOAD&&op<=ALOAD) && op!=INVOKESTATIC && !(op>=IRETURN&&op<=RETURN))
+                    if(op>=0 && op!=LDC && op!=ACONST_NULL && !(op>=ILOAD&&op<=ALOAD) && op!=INVOKESTATIC && !(op>=IRETURN&&op<=RETURN))
                         throw Selector.error(original,"original algorithm remains in output jar");
                 }
                 if(calls.size()!=2 || !new MethodKey(calls.getFirst().owner,calls.getFirst().name,calls.getFirst().desc).toString().equals(runtime.ensure())
@@ -233,10 +239,10 @@ public final class Transformer {
         method.visitInsn(ACONST_NULL);method.visitInsn(ARETURN);method.visitMaxs(0,0);method.visitEnd();writer.visitEnd();
         ClassNode node=new ClassNode();new ClassReader(writer.toByteArray()).accept(node,0);return node;
     }
-    private static void replace(ClassNode owner,MethodNode method,MethodKey key,String descriptor,String library,RuntimeLayout runtime) {
+    private static void replace(ClassNode owner,MethodNode method,MethodKey key,String descriptor,String library,RuntimeLayout runtime,String resolver) {
         InsnList code=new InsnList();
         code.add(new LdcInsnNode(Type.getObjectType(owner.name)));code.add(new LdcInsnNode(library));
-        code.add(new LdcInsnNode(RuntimeLayout.resolver(owner.name)));
+        code.add(resolver==null?new InsnNode(ACONST_NULL):new LdcInsnNode(resolver));
         code.add(new MethodInsnNode(INVOKESTATIC,runtime.owner,runtime.name("ensureRegistered"),RuntimeLayout.ENSURE_DESC,false));
         int local=0;
         if((method.access&ACC_STATIC)==0){code.add(new VarInsnNode(ALOAD,0));local=1;}

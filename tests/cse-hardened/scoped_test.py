@@ -81,25 +81,37 @@ def inspect_static(ir, shared, name="scoped_static_value"):
     storage = re.search(r"^" + re.escape(buffer) + r" = private global \[(\d+) x i8\] zeroinitializer", ir, re.M)
     assert storage and int(storage[1]) >= 26, buffer
     wrappers = re.findall(r"@ndkp_decrypt_string_[0-9a-fA-F]+", static)
-    if wrappers:
+    status = "@dec_status_" + buffer[len("@dec"):]
+    shared_call = re.search(r"@ndkp_decrypt_string_hardened\(ptr " + re.escape(buffer) +
+                            r", ptr " + re.escape(status) + r", (ptr [^\n]*)\)", static)
+    if shared_call:
+        ordinary = function(ir, "ndkp_decrypt_string_hardened")
+        parameters = re.search(r"@ndkp_decrypt_string_hardened\(ptr (%[\w.]+), ptr (%[\w.]+), ptr (%[\w.]+)\)", ordinary)
+        assert parameters, ordinary
+        destination, state, region_pointer = parameters.groups()
+        assert "call void @ndkp_cse_module_decode(ptr " + destination + ", ptr " + region_pointer + ")" in ordinary
+        region_argument = shared_call[1]
+    elif wrappers:
         assert len(wrappers) == 1 and int(wrappers[0].rsplit("_", 1)[1], 16) == shared, wrappers
         assert re.search(re.escape(wrappers[0]) + r"\(ptr " + re.escape(buffer) + r",", static), static
         ordinary = function(ir, wrappers[0][1:])
         parameters = re.search(re.escape(wrappers[0]) + r"\(ptr (%[\w.]+),", ordinary)
         assert parameters, ordinary
         destination = parameters[1]
+        state = status
     else:
         ordinary, destination = static, buffer
+        state = status
     calls = re.findall(r"call void @ndkp_cse_module_decode\([^\n]+", ordinary)
     assert len(calls) == 1 and calls[0].startswith("call void @ndkp_cse_module_decode(ptr " + destination + ","), ordinary
-    region = re.search(r"ptr @ndkp_cse_v1_regions, i(?:32|64) 0, i(?:32|64) (\d+)\)\)", calls[0])
+    region_argument = region_argument if shared_call else calls[0]
+    region = re.search(r"ptr @ndkp_cse_v1_regions, i(?:32|64) 0, i(?:32|64) (\d+)\)", region_argument)
     if region:
         assert int(region[1]) == shared, calls[0]
     else:
-        assert shared == 0 and calls[0].endswith(", ptr @ndkp_cse_v1_regions)"), calls[0]
-    status = "@dec_status_" + buffer[len("@dec"):]
-    assert re.search(r"cmpxchg ptr " + re.escape(status) + r", i32 0, i32 1", ordinary), ordinary
-    assert re.search(r"store atomic i32 2, ptr " + re.escape(status) + r" release", ordinary), ordinary
+        assert shared == 0 and "ptr @ndkp_cse_v1_regions" in region_argument, region_argument
+    assert re.search(r"cmpxchg ptr " + re.escape(state) + r", i32 0, i32 1 acquire monotonic", ordinary), ordinary
+    assert re.search(r"store atomic i32 2, ptr " + re.escape(state) + r" release", ordinary), ordinary
     print(f"[ir] {name}: region {shared}, independent static buffer, ordinary once decode chain", flush=True)
 
 
@@ -431,6 +443,7 @@ def build(args):
 
 
 def check_lifecycle(stdout, label, baseline=False):
+    assert stdout.count("scoped-load=begin") == stdout.count("scoped-load=ready") == 1, label
     if baseline:
         assert "lifecycle mapped=0 published=0 retired=0" in stdout, label
         assert "real-mmap " not in stdout and "publish ordinal=" not in stdout, label
@@ -442,10 +455,14 @@ def check_lifecycle(stdout, label, baseline=False):
     assert stdout.count("real-mmap ") == stdout.count("publish ordinal=") == stdout.count("retire ordinal=") == 13, label
 
 
-def check_auth_failure(stdout, label, mappings):
-    assert stdout.count("acquire-attempt") == 1 and stdout.count("real-mmap ") == mappings, label
+def check_auth_failure(stdout, label, mappings, allow_load_rejection=False):
     for text in ("publish ordinal=", "business-read", "attack-continued", "real-mprotect", "scoped-result=", "observer-reject"):
         assert text not in stdout, (label, text)
+    if allow_load_rejection and stdout.strip() == "scoped-load=begin":
+        return "load"
+    assert stdout.count("scoped-load=begin") == stdout.count("scoped-load=ready") == 1, label
+    assert stdout.count("acquire-attempt") == 1 and stdout.count("real-mmap ") == mappings, label
+    return "acquire"
 
 
 def device(args, manifest):
@@ -497,7 +514,8 @@ def device(args, manifest):
         for optimization in ("O0", "O2"):
             for attack in ("guard", "tag"):
                 result = execute(out / (optimization + "-" + attack + ".so"), "attack", 127)
-                check_auth_failure(result.stdout, optimization + "/" + attack, 0 if attack == "guard" else 1)
+                cases[-1]["rejectionStage"] = check_auth_failure(result.stdout, optimization + "/" + attack,
+                    0 if attack == "guard" else 1, allow_load_rejection=attack == "guard")
                 print(f"[device] {optimization}/{attack}: no publish or business continuation", flush=True)
         for mode, reason in ((1, "whole-mapping-wipe-missed-a-byte"), (2, "mapping-still-mapped-after-release"),
                              (3, "read-only-write-did-not-fault"), (4, "lease-not-retired")):
@@ -517,7 +535,8 @@ def device(args, manifest):
                                               ("tag", "tag", SIGNED_PACKAGE), ("guard", "guard", SIGNED_PACKAGE)):
                 result = execute(Path(apks[apk]["apk"]["path"]), "attack", 127, process_name=process_name,
                                  label="signed/" + label)
-                check_auth_failure(result.stdout, label, 0 if label == "guard" else 1)
+                cases[-1]["rejectionStage"] = check_auth_failure(result.stdout, label, 0 if label == "guard" else 1,
+                    allow_load_rejection=label in ("guard", "wrong-cert", "wrong-package"))
                 print(f"[signed-device] {label}: legitimate signature, no publish or business continuation", flush=True)
     finally:
         commands.run(*base, "shell", "rm", "-rf", remote, check=False)

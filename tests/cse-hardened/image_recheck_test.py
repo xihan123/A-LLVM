@@ -5,11 +5,61 @@ import os
 from pathlib import Path
 import re
 import shutil
+import struct
 import uuid
 
 from descriptor_test import descriptor_locations
 from scoped_test import Commands, digest
 from device_test import ROOT, cse
+
+
+def pool_locations(data):
+    """Return runtime/file locations for every authenticated module in an ELF."""
+    image = cse.Elf(data)
+
+    def virtual(offset):
+        return next(va + offset - start for _, start, va, size, _ in image.loads
+                    if start <= offset < start + size)
+
+    def position(address):
+        return next(start + address - va for _, start, va, size, _ in image.loads
+                    if va <= address < va + size)
+
+    shoff = struct.unpack_from('<Q', data, 40)[0]
+    entsize, count = struct.unpack_from('<HH', data, 58)
+    relocations = {}
+    for i in range(count):
+        entry = shoff + i * entsize
+        if struct.unpack_from('<I', data, entry + 4)[0] != 4:
+            continue
+        offset, size = struct.unpack_from('<QQ', data, entry + 24)
+        for p in range(offset, offset + size, 24):
+            address, info, addend = struct.unpack_from('<QQq', data, p)
+            if info == 1027:
+                relocations[address] = (p + 16, addend)
+
+    result = []
+    for payload, total in image.payloads():
+        blob_va = virtual(payload)
+        candidates = [address for address, (_, addend) in relocations.items()
+                      if addend == blob_va and address + 8 in relocations and address + 16 in relocations]
+        assert len(candidates) == 1, (hex(blob_va), candidates)
+        module_va = candidates[0]
+        cache_va = relocations[module_va + 8][1]
+        regions_va = relocations[module_va + 16][1]
+        module_file = position(module_va)
+        table_file = position(regions_va)
+        module_total, module_count = struct.unpack_from('<II', data, module_file + 24)
+        assert module_total == total and module_count >= 2
+        records = list(cse.records(data[payload:payload + total]))
+        assert len(records) == module_count
+        result.append({'payload': payload, 'total': total, 'blob_va': blob_va,
+                       'table_va': regions_va, 'table_file': table_file,
+                       'cache_va': cache_va,
+                       'module_va': module_va, 'module_file': module_file,
+                       'count': module_count, 'sentinel': records[-1][1]})
+    assert len(result) == len(image.payloads())
+    return image, result
 
 
 def main():
@@ -118,10 +168,16 @@ def main():
             # Parsing and codegen run LLVM verification, and use this exact inspected IR.
             commands.run(*common, '-' + opt, '-Xclang', '-disable-llvm-passes', '-c', ir,
                          '-o', out / (opt + '-' + label + '.o'))
+        second_pool_ir = out / (opt + '-second-pool.ll')
+        commands.run(*common, '-' + opt, *flags, '-S', '-emit-llvm', source / 'image_second_pool.cpp',
+                     '-o', second_pool_ir)
+        second_pool_text = second_pool_ir.read_text(encoding='utf-8')
+        assert 'ndkp_cse_v1_payload' in second_pool_text and 'NDKP_SECOND_REGISTERED_POOL_FIXTURE_7341' not in second_pool_text
+        commands.run(*common, '-' + opt, '-c', second_pool_ir, '-o', out / (opt + '-second-pool.o'))
         link = [*common, '-shared', '-static-libstdc++', '-Wl,--no-undefined,--pack-dyn-relocs=none',
                 out / (opt + '-zero.o'), out / 'identity.o', out / 'runtime.o']
         linked = out / (opt + '-linked.so')
-        commands.run(*link, out / (opt + '-pool.o'), '-ldl', '-o', linked)
+        commands.run(*link, out / (opt + '-pool.o'), out / (opt + '-second-pool.o'), '-ldl', '-o', linked)
         sealed = out / (opt + '.so')
         sealed.write_bytes(cse.process(linked.read_bytes()))
         cse.process(sealed.read_bytes(), True)
@@ -157,6 +213,8 @@ def main():
             rc = result.returncode
             results.append({'label': label, 'expected': expected, 'actual': rc})
             assert rc == expected, (label, expected, rc, result.stdout, result.stderr)
+            if expected == 127:
+                assert not result.stdout and not result.stderr, (label, result.stdout, result.stderr)
         for loader in ('recheck_loader', 'image_identity_loader'):
             device.run(*adb, 'push', out / loader, remote + '/' + loader)
             device.run(*adb, 'shell', 'chmod', '700', remote + '/' + loader)
@@ -174,6 +232,18 @@ def main():
                    ('cache-hash', pointers[1][1] + 4, 3), ('cache-inputs', pointers[1][1] + 36, 3),
                    ('sentinel', virtual(payload + sentinel + 32), 3)]
         attacks += [('descriptor-' + str(offset), virtual(module + offset), 1) for offset in (0, 8, 16, 24, 28)]
+        _, registered_pools = pool_locations(data)
+        assert len(registered_pools) == 2, len(registered_pools)
+        second = registered_pools[1]
+        attacks += [
+            ('second-pool-blob', virtual(second['payload']), 3),
+            ('second-pool-cache-hash', second['cache_va'] + 4, 3),
+            ('second-pool-cache-inputs', second['cache_va'] + 36, 3),
+            ('second-pool-regions', virtual(second['table_file'] + 5), 5),
+            ('second-pool-sentinel', virtual(second['payload'] + second['sentinel'] + 32), 3),
+        ]
+        attacks += [('second-pool-descriptor-' + str(offset),
+                     virtual(second['module_file'] + offset), 1) for offset in (0, 8, 16, 24, 28)]
         device.run(*adb, 'push', sealed, remote + '/test.so')
         for name, address, protection in attacks:
             run_case('warm-' + name, 'recheck_loader', [remote + '/test.so', 'warm', f'{address:x}', str(protection),
@@ -181,6 +251,17 @@ def main():
         device.run(*adb, 'push', out / 'O0.so', remote + '/other.so')
         for action, expected in (('two-dsos', 0), ('foreign', 127), ('foreign-mutation', 0)):
             run_case(action, 'image_identity_loader', [remote + '/test.so', remote + '/other.so', action], expected)
+        other_image, _, _, _, other_module, _ = descriptor_locations((out / 'O0.so').read_bytes())
+        other_address = next(va + other_module - start for _, start, va, size, _ in other_image.loads
+                             if start <= other_module < start + size)
+        run_case('foreign-registration', 'image_identity_loader',
+                 [remote + '/test.so', remote + '/other.so', 'foreign-registration', f'{other_address:x}'], 127)
+        def blob_rva(path):
+            _, _, _, _, _, pointers = descriptor_locations(path.read_bytes())
+            return pointers[0][1]
+        run_case('foreign-phdr-overlap', 'image_identity_loader',
+                 [remote + '/test.so', remote + '/other.so', 'foreign-phdr-overlap',
+                  f'{blob_rva(out / "O2.so"):x}', f'{blob_rva(out / "O0.so"):x}'], 127)
         device.run(*adb, 'push', callback_library, remote + '/callback.so')
         run_case('constructor-concurrency', 'image_identity_loader',
                  [remote + '/test.so', remote + '/callback.so', 'constructor-concurrency'], 0)

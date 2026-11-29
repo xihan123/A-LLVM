@@ -293,7 +293,9 @@ class FinalApkTest(unittest.TestCase):
             self.skipTest('requires lifetime v1 fixture')
         path = self.native / 'segments.json'
         segments = json.loads(path.read_text())
-        row = next(row for row in segments['segments'] if row['kind'] == 1)
+        row = next((row for row in segments['segments'] if row['kind'] == 1), None)
+        if row is None:
+            self.skipTest('requires a VM segment')
         row['lifetime'] = 'pinned-legacy' if row['lifetime'] == 'lease-v1' else 'lease-v1'
         path.write_text(json.dumps(segments))
         data['segmentsReceiptSha256'] = hashlib.sha256(path.read_bytes()).hexdigest()

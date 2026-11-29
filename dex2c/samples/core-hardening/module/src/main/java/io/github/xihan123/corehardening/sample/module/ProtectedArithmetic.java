@@ -6,6 +6,11 @@ import io.github.xihan123.dex2c.annotation.dex2c;
 public final class ProtectedArithmetic {
     private ProtectedArithmetic() {}
 
+    @dex2c(mode = ProtectionMode.NATIVE, integrityRecheck = BuildConfig.APK_INTEGRITY_RECHECK)
+    public static int integrityCheckpoint() {
+        return 45;
+    }
+
     @dex2c(mode = ProtectionMode.VMP)
     public static int calculate(int x, int y, int z) {
         int addXy = x + y;

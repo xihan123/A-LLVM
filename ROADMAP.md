@@ -2,7 +2,7 @@
 
 `[x]` 已完成，`[~]` 已实现但未完成端到端验证，`[ ]` 未开始。
 
-LLVM 21 的多组 VM 指令融合、首批 handler/操作数布局变体，以及 M3 的 p26 退休控制帧、p27 持久解释器缓存、p28 堆内联常量三批回收已完成本地专项与样例验证。p29 QSEG 显式敏感 native 借用与 p30 scoped CSE region 首批也已通过独立签名 fixture 和旧路径回归；p30 的默认关闭独立样例 probe 已完成真实主/worker 验证。随后进入共享库完整性和 AArch64 机器码保护。计划和各批验收见 [核心增强路线图](./docs/CORE_HARDENING_ROADMAP.md)。
+LLVM 21 的多组 VM 指令融合、首批 handler/操作数布局变体，以及 M3 的 p26 退休控制帧、p27 持久解释器缓存、p28 堆内联常量三批回收已完成本地专项与样例验证。p29 QSEG 显式敏感 native 借用与 p30 scoped CSE region 首批也已通过独立签名 fixture 和旧路径回归；p30 的默认关闭独立样例 probe 已完成真实主/worker 验证。随后进入共享库完整性和 AArch64 机器码保护。当前改动与验收范围见 [p32 记录](./docs/P32_CANDIDATE.md)。
 
 下面各阶段为历史记录，具体环境和验证范围见 [验证记录](./tests/VALIDATION.md)。
 
@@ -102,7 +102,7 @@ LLVM 21 的多组 VM 指令融合、首批 handler/操作数布局变体，以�
 ## 当前优先事项
 
 1. M1 多组融合与 M2 首批 handler/布局变体已在未改 Java/native 样例上完成本地验证；保持当前选择上限，完整业务覆盖与性能预算另行验收。
-2. p29 QSEG 与 p30 scoped CSE 借用首批已完成本地验证，按 [核心增强路线图](./docs/CORE_HARDENING_ROADMAP.md) 推进后续批次；局部 crypto 状态、M4/M5 和完整业务覆盖仍独立验收。当前本地证据不替代 p30 提交后的 CI。构建加速仍有独立的 [预构建复用计划](./BUILD_ACCELERATION_PLAN.md)。
+2. p29 QSEG 与 p30 scoped CSE 借用首批已完成本地验证；后续 crypto 状态清理与共享库完整性改动已纳入 [p32](./docs/P32_CANDIDATE.md)。当前补丁集设备验收、AArch64 后端保护和完整业务覆盖仍待完成。构建加速仍有独立的 [预构建复用计划](./BUILD_ACCELERATION_PLAN.md)。
 
 ## 发版前必做
 

@@ -20,6 +20,7 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Obfuscation/Utils.h"
 #include "llvm/Transforms/Utils/GlobalStatus.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/IPO/Attributor.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Constants.h"
@@ -436,13 +437,13 @@ static uint32_t hardenedCapacity(size_t Bytes) {
 
 // 0 = uninitialized, 1 = initializing, 2 = published. Only the winning
 // thread writes the buffer; acquire/release also publishes non-atomic bytes.
-static BasicBlock *emitOnceGuard(IRBuilder<> &B, GlobalVariable *State,
+static BasicBlock *emitOnceGuard(IRBuilder<> &B, Value *State,
                                  BasicBlock *Body, BasicBlock *Done) {
   Function *F = Body->getParent();
   LLVMContext &Ctx = F->getContext();
   BasicBlock *Claim = BasicBlock::Create(Ctx, "once.claim", F);
   BasicBlock *Wait = BasicBlock::Create(Ctx, "once.wait", F);
-  State->setAlignment(Align(4));
+  if (auto *Global = dyn_cast<GlobalVariable>(State)) Global->setAlignment(Align(4));
   auto *Ready = B.CreateLoad(B.getInt32Ty(), State);
   Ready->setAtomic(AtomicOrdering::Acquire);
   B.CreateCondBr(B.CreateICmpEQ(Ready, B.getInt32(2)), Done, Claim);
@@ -458,7 +459,7 @@ static BasicBlock *emitOnceGuard(IRBuilder<> &B, GlobalVariable *State,
   return Claim;
 }
 
-static void emitOncePublish(IRBuilder<> &B, GlobalVariable *State) {
+static void emitOncePublish(IRBuilder<> &B, Value *State) {
   auto *Store = B.CreateStore(B.getInt32(2), State);
   Store->setAtomic(AtomicOrdering::Release);
 }
@@ -515,6 +516,7 @@ namespace {
 		GlobalVariable *HardenedRegions = nullptr;
 		GlobalVariable *HardenedModule = nullptr;
 		Function *HardenedDecode = nullptr;
+		Function *HardenedStringDecrypt = nullptr;
 		Function *HardenedAcquire = nullptr;
 		uint32_t HardenedSize = 0;
 		std::map<unsigned, std::pair<GlobalVariable *, unsigned>> SegmentEntries;
@@ -523,7 +525,7 @@ namespace {
 		Function *buildHardenedModuleDecode(Module &M, bool Recheck = false, bool Scoped = false,
                                          bool Register = false);
 		Function *buildImageRecheck(Module &M);
-		Function *buildHardenedDecrypt(Module &M, const CSPEntry *Entry);
+		Function *buildHardenedDecrypt(Module &M);
 		bool UsePerKey = false;   ///< ChaCha8 派生密钥（不内联存储密钥）
 		bool UseBind = false;     ///< 把运行期包名哈希折进 pepper（蕴含 UsePerKey）
 		std::string BindPackage;  ///< 期望包名（构建期，-irobf-cse-bind-package）
@@ -753,8 +755,7 @@ bool StringEncryption::runOnModule(Module &M) {
 				    ZeroInit, "dec" + Twine::utohexstr(Entry->ID) + GV.getName());
 				GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 				    Zero, "dec_status_" + Twine::utohexstr(Entry->ID) + GV.getName());
-				DecGV->setSection(".AProtect.data");
-				DecStatus->setSection(".AProtect.data");
+				DecStatus->setAlignment(Align(4));
 				DecGV->setAlignment(MaybeAlign(GV.getAlignment()));
 				DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 				DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
@@ -785,8 +786,7 @@ bool StringEncryption::runOnModule(Module &M) {
 					    ZeroInit, "dec" + Twine::utohexstr(Entry->ID) + GV.getName());
 					GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 					    Zero, "dec_status_" + Twine::utohexstr(Entry->ID) + GV.getName());
-					DecGV->setSection(".AProtect.data");
-					DecStatus->setSection(".AProtect.data");
+					DecStatus->setAlignment(Align(4));
 					DecGV->setAlignment(MaybeAlign(GV.getAlignment()));
 					DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 					DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
@@ -818,8 +818,10 @@ bool StringEncryption::runOnModule(Module &M) {
 	}
 
 	// 强化模式下：先建 pepper 分片 + 一次性共享解码核心（bind 时含包名 key）。
-	if (UseHardened && !ConstantStringPool.empty())
+	if (UseHardened && !ConstantStringPool.empty()) {
 		buildHardenedTable(M);
+		HardenedStringDecrypt = buildHardenedDecrypt(M);
+	}
 	if (UsePerKey && !UseHardened) {
 		PepperLo = RandomEngine.get_uint64_t();
 		PepperHi = RandomEngine.get_uint64_t();
@@ -853,10 +855,7 @@ bool StringEncryption::runOnModule(Module &M) {
 	}
 
 	for (CSPEntry *Entry : ConstantStringPool) {
-		if (UseHardened) {
-			Entry->DecFunc = buildHardenedDecrypt(M, Entry);
-			continue;
-		}
+		if (UseHardened) continue;
 		if (!UsePerKey) {
 			// 基线：位置相关字节链式密码 + 内联密钥（不改动已验证路径）。
 			if (!Entry->IsUTF16) {
@@ -931,12 +930,10 @@ bool StringEncryption::runOnModule(Module &M) {
 			Constant *ZeroInit = Constant::getNullValue(EltType);
 			GlobalVariable *DecGV = new GlobalVariable(M, EltType, false, GlobalValue::PrivateLinkage,
 			    ZeroInit, "dec_" + GV->getName());
-			DecGV->setSection(".AProtect.data");
 			DecGV->setAlignment(MaybeAlign(GV->getAlignment()));
 			DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 			GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 			    Zero, "dec_status_" + GV->getName());
-			DecStatus->setSection(".AProtect.data");
 			DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
 			CSUser *User = new CSUser(EltType, GV, DecGV);
 			User->DecStatus = DecStatus;
@@ -1127,13 +1124,17 @@ bool StringEncryption::runOnModule(Module &M) {
 
 	deleteUnusedGlobalVariable();
 	for (CSPEntry *Entry : ConstantStringPool) {
-		if (Entry->DecFunc->use_empty()) {
+		if (Entry->DecFunc && Entry->DecFunc->use_empty()) {
 			Entry->DecFunc->eraseFromParent();
 		}
 		if (isCseScopedEnabled()) {
 			if (Entry->DecGV->use_empty()) Entry->DecGV->eraseFromParent();
 			if (Entry->DecStatus->use_empty()) Entry->DecStatus->eraseFromParent();
 		}
+	}
+	if (HardenedStringDecrypt && HardenedStringDecrypt->use_empty()) {
+		HardenedStringDecrypt->eraseFromParent();
+		HardenedStringDecrypt = nullptr;
 	}
 	// 若全部薄封装被擦除，共享解码核心/包名 key 亦无用户，回收之。
 	if (SharedDecodeFunc && SharedDecodeFunc->use_empty()) {
@@ -1811,31 +1812,30 @@ Function *StringEncryption::buildHardenedModuleDecode(Module &M, bool Recheck, b
   return F;
 }
 
-Function *StringEncryption::buildHardenedDecrypt(Module &M, const CSPEntry *Entry) {
+Function *StringEncryption::buildHardenedDecrypt(Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *Ptr = PointerType::get(Ctx, 0);
-  Function *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), {Ptr, Ptr}, false),
-      GlobalValue::PrivateLinkage, "ndkp_decrypt_string_" + Twine::utohexstr(Entry->ID), &M);
+  SmallVector<Type *, 6> Parameters = {Ptr, Ptr, Ptr};
+  if (isSegmentedDataEnabled())
+    Parameters.append(3, Type::getInt32Ty(Ctx));
+  Function *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), Parameters, false),
+      GlobalValue::PrivateLinkage, "ndkp_decrypt_string_hardened", &M);
   F->setMetadata("noobf", MDNode::get(Ctx, {}));
+  F->addFnAttr(Attribute::NoInline);
   BasicBlock *Enter = BasicBlock::Create(Ctx, "Enter", F);
   BasicBlock *Body = BasicBlock::Create(Ctx, "Body", F);
   BasicBlock *Exit = BasicBlock::Create(Ctx, "Exit", F);
-  IRBuilder<> B(Enter); emitOnceGuard(B, Entry->DecStatus, Body, Exit);
+  IRBuilder<> B(Enter); emitOnceGuard(B, F->getArg(1), Body, Exit);
   B.SetInsertPoint(Body);
   if (isSegmentedDataEnabled()) {
-    auto [Ref, Offset] = SegmentEntries.at(Entry->ID);
     auto Copy = M.getOrInsertFunction("ndkp_qseg_copy",
         FunctionType::get(B.getVoidTy(), {Ptr, Ptr, B.getInt32Ty(), B.getInt32Ty(), B.getInt32Ty()}, false));
     cast<Function>(Copy.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
-    unsigned Length = Entry->IsUTF16 ? Entry->Data16.size() * 2 : Entry->Data.size();
-    B.CreateCall(Copy, {F->getArg(0), Ref, B.getInt32(Offset), B.getInt32(Length),
-                       B.getInt32(Entry->IsUTF16 ? 2 : 1)});
+    B.CreateCall(Copy, {F->getArg(0), F->getArg(2), F->getArg(3), F->getArg(4), F->getArg(5)});
   } else {
-    Value *Region = B.CreateInBoundsGEP(HardenedRegions->getValueType(), HardenedRegions,
-        {B.getInt32(0), B.getInt32(Entry->ID)});
-    B.CreateCall(HardenedDecode, {F->getArg(0), Region});
+    B.CreateCall(HardenedDecode, {F->getArg(0), F->getArg(2)});
   }
-  emitOncePublish(B, Entry->DecStatus); B.CreateBr(Exit);
+  emitOncePublish(B, F->getArg(1)); B.CreateBr(Exit);
   B.SetInsertPoint(Exit); B.CreateRetVoid();
   return F;
 }
@@ -2091,7 +2091,11 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 	}
 	LLVMContext &Ctx = F->getContext();
 	LowerConstantExpr(*F);
+	// Edge splitting and injected calls must not extend the instruction scan.
+	SmallVector<Instruction *, 64> OriginalInstructions;
+	for (Instruction &Inst : instructions(F)) OriginalInstructions.push_back(&Inst);
 	SmallPtrSet<GlobalVariable *, 16> LiveBuffers;
+	std::map<std::pair<BasicBlock *, bool>, SmallPtrSet<GlobalVariable *, 16>> PhiEdgeBuffers;
 	bool Changed = false;
 
 	auto getSafeInsertPoint = [](Instruction *Inst) -> Instruction * {
@@ -2118,11 +2122,25 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 		}
 		IRBuilder<> IRB(getSafeInsertPoint(InsertBefore));
 		Value *OutBuf = IRB.CreateBitCast(Entry->DecGV, PointerType::get(Ctx, 0));
-		Value *Data = IRB.CreateInBoundsGEP(
-		                  EncryptedStringTable->getValueType(),
-		                  EncryptedStringTable,
-		                  {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
-		fixEH(IRB.CreateCall(Entry->DecFunc, {OutBuf, Data}));
+		if (UseHardened) {
+			SmallVector<Value *, 6> Arguments = {OutBuf, Entry->DecStatus};
+			if (isSegmentedDataEnabled()) {
+				auto [Ref, Offset] = SegmentEntries.at(Entry->ID);
+				unsigned Length = Entry->IsUTF16 ? Entry->Data16.size() * 2 : Entry->Data.size();
+				Arguments.append({Ref, IRB.getInt32(Offset), IRB.getInt32(Length),
+				                  IRB.getInt32(Entry->IsUTF16 ? 2 : 1)});
+			} else {
+				Arguments.push_back(IRB.CreateInBoundsGEP(HardenedRegions->getValueType(), HardenedRegions,
+				    {IRB.getInt32(0), IRB.getInt32(Entry->ID)}));
+			}
+			fixEH(IRB.CreateCall(HardenedStringDecrypt, Arguments));
+		} else {
+			Value *Data = IRB.CreateInBoundsGEP(
+			                  EncryptedStringTable->getValueType(),
+			                  EncryptedStringTable,
+			                  {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
+			fixEH(IRB.CreateCall(Entry->DecFunc, {OutBuf, Data}));
+		}
 		LiveBuffers.insert(Entry->DecGV);
 	};
 
@@ -2238,19 +2256,48 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 		return false;
 	};
 
-	for (BasicBlock &BB : *F) {
-		LiveBuffers.clear();
-		Instruction *BlockInsertPoint = &*BB.getFirstInsertionPt();
-		for (Instruction &Inst : BB) {
-			if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
-				for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
-					Changed |= handleResolvedOperand(Inst, PHI->getIncomingValue(i),
-					                                 BlockInsertPoint);
+	BasicBlock *CurrentBB = nullptr;
+	for (Instruction *Original : OriginalInstructions) {
+		Instruction &Inst = *Original;
+		BasicBlock *BB = Inst.getParent();
+		if (BB != CurrentBB) {
+			LiveBuffers.clear();
+			CurrentBB = BB;
+		}
+		if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
+			for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
+				Value *Carrier = PHI->getIncomingValue(i);
+				BasicBlock *Pred = PHI->getIncomingBlock(i);
+				Instruction *Term = Pred->getTerminator();
+				Instruction *EdgeInsertPoint = nullptr;
+				bool AtBlockStart = false;
+				// Direct record PHIs only; lowered GEPs and EH retain their existing handling.
+				if (auto *GV = dyn_cast<GlobalVariable>(Carrier);
+				    GV && isCsePhiEdgesEnabled() && resolveCSPEntryGlobal(GV) && !BB->isEHPad() && !Pred->isEHPad() &&
+				    (isa<BranchInst>(Term) || isa<SwitchInst>(Term))) {
+					if (Term->getNumSuccessors() == 1) {
+						EdgeInsertPoint = Term;
+					} else if (BB->getUniquePredecessor() == Pred) {
+						EdgeInsertPoint = &*BB->getFirstInsertionPt();
+						AtBlockStart = true;
+					} else if (BasicBlock *Edge = SplitCriticalEdge(Pred, BB,
+					               CriticalEdgeSplittingOptions().setMergeIdenticalEdges().setKeepOneInputPHIs())) {
+						EdgeInsertPoint = Edge->getTerminator();
+					}
 				}
-			} else {
-				for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
-					Changed |= handleResolvedOperand(Inst, *op, &Inst);
+				if (EdgeInsertPoint) {
+					// A guard at a predecessor tail must not suppress an earlier ordinary use.
+					auto &EdgeBuffers = PhiEdgeBuffers[{EdgeInsertPoint->getParent(), AtBlockStart}];
+					LiveBuffers.swap(EdgeBuffers);
+					Changed |= handleResolvedOperand(Inst, Carrier, EdgeInsertPoint);
+					LiveBuffers.swap(EdgeBuffers);
+				} else {
+					Changed |= handleResolvedOperand(Inst, Carrier, &*BB->getFirstInsertionPt());
 				}
+			}
+		} else {
+			for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
+				Changed |= handleResolvedOperand(Inst, *op, &Inst);
 			}
 		}
 	}

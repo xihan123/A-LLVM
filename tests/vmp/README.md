@@ -23,7 +23,7 @@ VM callee/递归调用。支持 `--clang` 和 `--work-dir`；不传序列号仅�
 
 每次入口增加与 VM 数据帧大小成正比的栈空间和清零成本，大帧及深递归需单独测量。
 跨 VM 的 `longjmp`、线程取消、异步信号重入不受支持，原有向量、动态 alloca、过度对齐等
-IR 支持边界也未扩展。详情见 [p9 验证记录](../../docs/vmp-call-frames-p9.md)。
+IR 支持边界也未扩展。
 
 ## p26 退休控制帧擦除
 
@@ -53,8 +53,8 @@ python tests/vmp/call_frames.py --clang "$P25_CLANG" --ndk "$NDK" --serial "$SER
   --semantic-only --work-dir work/m3-frame-wipe-p26/negative
 ```
 
-第二条命令应在旧版保留退休槽内容时失败。p26 只处理退休控制帧；后续缓存批次见下节，受控敏感数据借用
-仍在 [M3 路线图](../../docs/CORE_HARDENING_ROADMAP.md#m3-敏感数据借用与-vm-状态回收) 中待做。
+第二条命令应在旧版保留退休槽内容时失败。p26 只处理退休控制帧；后续缓存批次见下节。
+受控敏感数据借用见 [QSEG 接入说明](../../runtime/QSEG.md)。
 
 本轮 LLVM 21 六模式设备验证全部通过，四个观察模式均确认 88 字节完整帧、4 字节 padding、
 正常/原生异常/嵌套和八线程；最终记录在 `work/m3-frame-wipe-p26/final-call-frames.log`
@@ -236,7 +236,6 @@ SO、结构与设备日志，完成后写 `results.json`。默认模式仍为原
 
 本地报告位于 `work/m2-variants-p25/` 的 `fusion-device/results.json`、
 `timing-repeat/results.json` 与 `sol/machine-evidence.json`，不随 Git 提供。
-实现边界和成本见 [M2 验收](../../docs/CORE_HARDENING_ROADMAP.md#m2-handler-与操作数布局变体)。
 
 ## 既有覆盖
 
@@ -306,7 +305,7 @@ python -B -m unittest discover -s tests/vmp -p 'test_opcode_diversity.py'
 
 这些检查验证本次样本的逐方法差异与旧 key-only 恢复器失败，不证明不可恢复或随机性强度。
 运行语义还需执行上面的
-设备回归；旧恢复器失败不等于无法恢复，见 [离线加固记录](../../docs/vmp-offline-p12.md)。
+设备回归。
 
 ```bash
 bash scripts/gen_vm_bitcode.sh "$CLANG" aarch64 20
@@ -314,3 +313,45 @@ bash scripts/gen_vm_bitcode.sh "$CLANG" aarch64 20
 
 最后一个参数选择 `20`、`21` 或 `all`，默认 `all`。生成器拒绝用新版 LLVM 向旧版 overlay 写入
 bitcode；同时更新两个版本时，使用 LLVM 20。编译器需配置 Android sysroot。不要手改 `vm.h`。
+
+## p32 候选 VMP eligibility 门禁
+
+以下功能纳入唯一的 [p32 未发布候选](../../docs/P32_CANDIDATE.md)。本节设备和构建结果来自历史
+实验批次 p46，不是另一个 release；复现路径、冻结名称与数据保留原名，不代表整包当前验收。
+
+LLVM 20/21 的门禁对无法证明保真的 `alloca` 形式（包括非单位/动态数量、非 entry、非零地址空间、特殊标记、
+不可证明的 frame offset 或不满足显式/ABI 对齐）拒绝保护该函数。精确 `allocaCursor` 与保守 `frameUpperBound` 分开计数，
+后者上限为 1 MiB，包含结果槽及 operand/`ConstantExpr` 子 operand 的潜在辅助 slots；超估可能使实际 frame 小于
+1 MiB 的函数也被拒绝，此限值不是栈安全保证。volatile/atomic load/store、非零地址空间内存访问、所有
+`AtomicRMW` 与 `cmpxchg` 均拒绝。`fence` 仅接受 `System`/`SingleThread` scope，VM handler 以 system `seq_cst`
+执行（保守加强）；custom scope 拒绝。普通非 atomic 内存访问与
+类型中长度固定的数组仍须通过保护编译和独立 C oracle；未选中的函数应保持原样。LLVM 21 strict 模式还应将所选
+不支持函数拒绝提升为编译失败；LLVM 20 不宣称此项。兼容范围及 Xposed/LSPosed 失败契约见
+[p32 限制](../../docs/P32_CANDIDATE.md#待验项与限制)。
+
+```bash
+python -B tests/vmp/eligibility.py --clang "$CLANG" --ndk "$NDK" --serial "$SERIAL" \
+  --work-dir work/p46-vmp-eligibility/eligibility
+```
+
+`--work-dir` 下每次建立独立子目录，保留 `results.json`、原始子命令 `commands.json` 及 IR/对象。
+`--serial` 运行 ARM64 设备上的独立 C oracle；省略时仅做主机编译/IR/链接检查。CI build 模式已接入此测试且不传
+`--serial`；本地手动设备运行独立记录。
+
+2026-11-29 的 LLVM 20/21 最终候选各通过 28 项拒绝、9 种合法 IR 的 VMP bytecode 检查，并在 GM1901 上运行固定数组与
+普通内存访问的独立 C oracle；LLVM 21 另通过逐例 strict 诊断与合法 receipt 检查。两版 callframes 六模式和 memoryops
+设备验证、LLVM 21 fusion 的 post/对象/设备 oracle 均通过。记录在 `work/p46-vmp-eligibility/` 的对应 `*-final.json/.log`，
+测试布局和设备限制见 [p32 记录](../../docs/P32_CANDIDATE.md#待验项与限制)。
+
+roundtrip 两版各 12 组合（concurrent 四模式、global O0/O2 各四模式）真机通过，退出 0，耗时分别为 25.56s、15.81s。
+保护模式逐一断言指定函数存在真实 bytecode，plain 断言无保护输出。`global_roundtrip` / `global_tls` 局部 `optnone`
+保留普通全局/TLS 引用，不代表这两个函数的完全优化 O2 覆盖；原 volatile fixture 两版均被拒绝（exit 1）。命令为：
+
+```bash
+bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk20 windows-x86_64 192.168.43.102:5555
+bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk21 windows-x86_64 192.168.43.102:5555
+```
+
+正式证据为 `work/p46-vmp-eligibility/roundtrip20-verified.json`、`roundtrip21-verified.json` 及同名 `.log`；
+旧 `roundtrip20/21-final` 含 native fallback，仅作历史诊断。审查状态：
+**【初审3项已修并真实回归，但最终Astra复审未完成/未获通过】**。

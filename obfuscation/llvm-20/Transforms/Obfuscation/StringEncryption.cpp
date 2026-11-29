@@ -19,6 +19,7 @@
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Obfuscation/Utils.h"
 #include "llvm/Transforms/Utils/GlobalStatus.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/IPO/Attributor.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Constants.h"
@@ -1685,7 +1686,11 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 	}
 	LLVMContext &Ctx = F->getContext();
 	LowerConstantExpr(*F);
+	// Edge splitting and injected calls must not extend the instruction scan.
+	SmallVector<Instruction *, 64> OriginalInstructions;
+	for (Instruction &Inst : instructions(F)) OriginalInstructions.push_back(&Inst);
 	SmallPtrSet<GlobalVariable *, 16> LiveBuffers;
+	std::map<std::pair<BasicBlock *, bool>, SmallPtrSet<GlobalVariable *, 16>> PhiEdgeBuffers;
 	bool Changed = false;
 
 	auto getSafeInsertPoint = [](Instruction *Inst) -> Instruction * {
@@ -1832,19 +1837,48 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 		return false;
 	};
 
-	for (BasicBlock &BB : *F) {
-		LiveBuffers.clear();
-		Instruction *BlockInsertPoint = &*BB.getFirstInsertionPt();
-		for (Instruction &Inst : BB) {
-			if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
-				for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
-					Changed |= handleResolvedOperand(Inst, PHI->getIncomingValue(i),
-					                                 BlockInsertPoint);
+	BasicBlock *CurrentBB = nullptr;
+	for (Instruction *Original : OriginalInstructions) {
+		Instruction &Inst = *Original;
+		BasicBlock *BB = Inst.getParent();
+		if (BB != CurrentBB) {
+			LiveBuffers.clear();
+			CurrentBB = BB;
+		}
+		if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
+			for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
+				Value *Carrier = PHI->getIncomingValue(i);
+				BasicBlock *Pred = PHI->getIncomingBlock(i);
+				Instruction *Term = Pred->getTerminator();
+				Instruction *EdgeInsertPoint = nullptr;
+				bool AtBlockStart = false;
+				// Direct record PHIs only; lowered GEPs and EH retain their existing handling.
+				if (auto *GV = dyn_cast<GlobalVariable>(Carrier);
+				    GV && isCsePhiEdgesEnabled() && resolveCSPEntryGlobal(GV) && !BB->isEHPad() && !Pred->isEHPad() &&
+				    (isa<BranchInst>(Term) || isa<SwitchInst>(Term))) {
+					if (Term->getNumSuccessors() == 1) {
+						EdgeInsertPoint = Term;
+					} else if (BB->getUniquePredecessor() == Pred) {
+						EdgeInsertPoint = &*BB->getFirstInsertionPt();
+						AtBlockStart = true;
+					} else if (BasicBlock *Edge = SplitCriticalEdge(Pred, BB,
+					               CriticalEdgeSplittingOptions().setMergeIdenticalEdges().setKeepOneInputPHIs())) {
+						EdgeInsertPoint = Edge->getTerminator();
+					}
 				}
-			} else {
-				for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
-					Changed |= handleResolvedOperand(Inst, *op, &Inst);
+				if (EdgeInsertPoint) {
+					// A guard at a predecessor tail must not suppress an earlier ordinary use.
+					auto &EdgeBuffers = PhiEdgeBuffers[{EdgeInsertPoint->getParent(), AtBlockStart}];
+					LiveBuffers.swap(EdgeBuffers);
+					Changed |= handleResolvedOperand(Inst, Carrier, EdgeInsertPoint);
+					LiveBuffers.swap(EdgeBuffers);
+				} else {
+					Changed |= handleResolvedOperand(Inst, Carrier, &*BB->getFirstInsertionPt());
 				}
+			}
+		} else {
+			for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
+				Changed |= handleResolvedOperand(Inst, *op, &Inst);
 			}
 		}
 	}

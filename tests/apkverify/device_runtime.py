@@ -27,6 +27,7 @@ def main():
     for name in ('sdk', 'java-home', 'ndk', 'fixtures', 'output'):
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--serial', required=True)
+    parser.add_argument('--build-only', action='store_true')
     args = parser.parse_args()
     out = args.output.resolve(); out.mkdir(parents=True, exist_ok=True)
     native = args.fixtures.resolve() / 'native'
@@ -66,6 +67,9 @@ def main():
              'host.apk': apk('host', 'host', 'wrong.jks'), 'base.apk': apk('base'),
              'bad.apk': apk('bad', signer='wrong.jks'), 'reenter.apk': apk('reenter', 'reenter'),
              'module.so': out / 'module.so', 'driver': out / 'driver'}
+    if args.build_only:
+        print('prepared runtime origin fixtures:', out)
+        return
     adb = [args.sdk / 'platform-tools/adb.exe', '-s', args.serial]
     def shell(*command, root=False, check=True):
         text = shlex.join(map(str, command))
@@ -75,6 +79,9 @@ def main():
     token = uuid.uuid4().hex
     remote = '/data/local/tmp/ndkp-verify-' + token
     installed = '/data/app/ndkp-verify-' + token
+    parent = '/data/app/~~ndkp-verify-' + token
+    moved = parent + '-moved'
+    replacement = parent + '-replacement'
     results = []
     try:
         shell('mkdir', remote)
@@ -85,14 +92,24 @@ def main():
 
         def copy(source, destination):
             shell('cp', remote + '/' + source, installed + '/' + destination, root=True)
-        def probe(label, path, expected=0, *extra):
-            result = shell(remote + '/driver', path, *extra, root=True, check=False)
+        def probe(label, path, expected=0, *extra, timeout=None):
+            command = [remote + '/driver', path, *extra]
+            if timeout is not None:
+                command = ['timeout', str(timeout), *command]
+            result = shell(*command, root=True, check=False)
             if result.returncode != expected or (result.stdout.strip() == 'verified') != (expected == 0):
                 raise AssertionError((label, expected, result.returncode, result.stdout, result.stderr))
-            results.append({'case': label, 'exitCode': result.returncode})
+            results.append({'case': label, 'exitCode': result.returncode,
+                            'stdout': result.stdout, 'stderr': result.stderr})
             print('[ok]', label, flush=True)
+            return result
         direct = '!/lib/arm64-v8a/libcheck.so'
         probe('standalone-concurrent', remote + '/module.apk' + direct)
+        probe('standalone-full-recheck', remote + '/module.apk' + direct, 0, 'recheck')
+        probe('same-bytes-anonymous-map-replacement-rejected', remote + '/module.apk' + direct,
+              127, 'map-replace-recheck')
+        probe('legal-anchor-vma-split-accepted', remote + '/module.apk' + direct,
+              0, 'vma-split-recheck')
         probe('different-host-certificate', remote + '/module.apk' + direct, 0, 'host', remote + '/host.apk' + direct)
         probe('initialization-reentry', remote + '/reenter.apk' + direct, 127)
         copy('module.apk', 'base.apk')
@@ -102,6 +119,7 @@ def main():
         shell('rm', installed + '/split_added.apk', root=True)
         copy('base.apk', 'base.apk'); copy('module.apk', 'split_config.arm64.apk')
         probe('split-direct', installed + '/split_config.arm64.apk' + direct)
+        probe('split-full-recheck', installed + '/split_config.arm64.apk' + direct, 0, 'recheck')
         copy('bad.apk', 'base.apk')
         probe('wrong-base-signer', installed + '/split_config.arm64.apk' + direct, 127)
         copy('base.apk', 'base.apk'); copy('bad.apk', 'split_extra.apk')
@@ -111,8 +129,10 @@ def main():
         probe('missing-base', installed + '/split_config.arm64.apk' + direct, 127)
         copy('base.apk', 'base.apk'); copy('module.so', 'lib/arm64/libcheck.so')
         probe('split-extracted-stored', installed + '/lib/arm64/libcheck.so')
+        probe('split-extracted-stored-recheck', installed + '/lib/arm64/libcheck.so', 0, 'recheck')
         copy('compressed.apk', 'split_config.arm64.apk')
         probe('split-extracted-deflate', installed + '/lib/arm64/libcheck.so')
+        probe('split-extracted-deflate-recheck', installed + '/lib/arm64/libcheck.so', 0, 'recheck')
         probe('extracted-file-modified-after-verification', installed + '/lib/arm64/libcheck.so', 127,
               'change', installed + '/lib/arm64/libcheck.so')
         probe('extracted-file-substitution', installed + '/lib/arm64/libcheck.so', 127)
@@ -123,11 +143,43 @@ def main():
         shell('rm', installed + '/split_config.arm64.apk', root=True)
         copy('compressed.apk', 'base.apk')
         probe('base-extracted-deflate', installed + '/lib/arm64/libcheck.so')
+        probe('base-extracted-deflate-recheck', installed + '/lib/arm64/libcheck.so', 0, 'recheck')
+        for extracted in (False, True):
+            for prefix in (parent, replacement):
+                shell('mkdir', '-p', prefix + '/package/lib/arm64', root=True)
+                shell('cp', remote + ('/compressed.apk' if extracted else '/module.apk'),
+                      prefix + '/package/base.apk', root=True)
+                if extracted:
+                    shell('cp', remote + '/module.so', prefix + '/package/lib/arm64/libcheck.so', root=True)
+            path = parent + ('/package/lib/arm64/libcheck.so' if extracted else '/package/base.apk' + direct)
+            label = 'extracted-ancestor-path-replacement' if extracted else 'direct-ancestor-path-replacement'
+            result = probe(label, path, 127, 'move-parent-recheck', parent, moved, replacement)
+            if result.stdout.splitlines() != ['cached-source-unchanged force-recheck=attempt']:
+                raise AssertionError('must pass retained-fd identity checks before explicit path recheck')
+            results[-1]['heldIdentityChecksPassedAfterMove'] = True
+            for prefix in (parent, moved):
+                shell('rm', '-r', prefix, root=True)
+        # Standalone origin has no installed-directory snapshot to reject first.
+        fifo_parent, fifo_moved, fifo_replacement = (remote + '/' + name for name in ('origin', 'moved', 'replacement'))
+        shell('mkdir', fifo_parent, fifo_replacement, root=True)
+        shell('cp', remote + '/module.apk', fifo_parent + '/module.apk', root=True)
+        shell('mkfifo', fifo_replacement + '/module.apk', root=True)
+        result = probe('standalone-ancestor-fifo-replacement', fifo_parent + '/module.apk' + direct, 127,
+                       'move-parent-recheck', fifo_parent, fifo_moved, fifo_replacement, timeout=15)
+        if result.stdout.splitlines() != ['cached-source-unchanged force-recheck=attempt']:
+            raise AssertionError('must reach explicit path recheck before rejecting the FIFO')
+        results[-1]['heldIdentityChecksPassedAfterMove'] = True
+        results[-1]['timeoutSeconds'] = 15
     finally:
-        # Only these two fresh UUID paths are owned by this test. Never remove /data/app itself.
+        # Remove only this test's fresh UUID paths, including root-owned FIFO fixtures.
         assert installed.startswith('/data/app/ndkp-verify-') and installed.endswith(token)
         shell('rm', '-r', installed, root=True, check=False)
-        shell('rm', '-r', remote, check=False)
+        shell('rm', '-r', remote, root=True)
+        for prefix in (parent, moved, replacement):
+            assert prefix in ('/data/app/~~ndkp-verify-' + token,
+                              '/data/app/~~ndkp-verify-' + token + '-moved',
+                              '/data/app/~~ndkp-verify-' + token + '-replacement')
+            shell('rm', '-r', prefix, root=True, check=False)
         (out / 'results.json').write_text(json.dumps({'serial': args.serial, 'results': results}, indent=2) + '\n')
 
 

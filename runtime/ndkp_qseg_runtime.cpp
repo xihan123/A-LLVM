@@ -252,19 +252,22 @@ Resource& resource(State& s, const uint8_t* ref) {
 const uint8_t* decode(State& s, const Resource& r, const ID& id) {
   auto* out = static_cast<uint8_t*>(allocate(r.size)); size_t cursor = 0;
   for (uint32_t i = 0; i < r.chunks.size(); ++i) {
-    const Chunk& c = r.chunks[i]; std::vector<uint8_t> cipher(c.stored);
-    read(s.fd, s.offset + c.offset, cipher.data(), cipher.size());
+    const Chunk& c = r.chunks[i];
+    if (!c.codec && c.stored != c.plain) fail();
+    std::vector<uint8_t> cipher(c.codec ? c.stored : 0);
+    uint8_t* data = c.codec ? cipher.data() : out + cursor;
+    read(s.fd, s.offset + c.offset, data, c.stored);
     uint8_t key[32], aad[64]; chunkKey(s, id, r.kind, i, key);
     std::memcpy(aad, ndkp_qseg_image + 24, 16); std::memcpy(aad + 16, c.entry.data(), 48);
-    const bool valid = ndkp_qseg_open(key, aad, sizeof aad, cipher.data(), cipher.size(), c.entry.data() + 48);
-    wipe(key, sizeof key); if (!valid) { wipe(cipher.data(), cipher.size()); fail(); }
+    const bool valid = ndkp_qseg_open(key, aad, sizeof aad, data, c.stored, c.entry.data() + 48);
+    wipe(key, sizeof key); if (!valid) { wipe(data, c.stored); fail(); }
     if (c.codec) {
       z_stream z{}; z.next_in = cipher.data(); z.avail_in = c.stored; z.next_out = out + cursor; z.avail_out = c.plain;
       if (inflateInit2(&z, -15) != Z_OK) fail();
       const int result = inflate(&z, Z_FINISH);
       const bool ok = result == Z_STREAM_END && z.total_out == c.plain && z.total_in == c.stored;
       inflateEnd(&z); if (!ok) fail();
-    } else { if (c.stored != c.plain) fail(); std::memcpy(out + cursor, cipher.data(), c.plain); }
+    }
     wipe(cipher.data(), cipher.size()); cursor += c.plain;
   }
   if (cursor != r.size) fail();
@@ -341,7 +344,11 @@ extern "C" void ndkp_qseg_verify() {
   State& s = state(); std::lock_guard<std::mutex> guard(s.mutex); initialize(s);
 }
 extern "C" void ndkp_qseg_recheck() {
-  State& s = state(); std::lock_guard<std::mutex> guard(s.mutex); initialize(s);
+  State& s = state(); std::lock_guard<std::mutex> guard(s.mutex);
+#if defined(NDKP_APK_VERIFY)
+  ndkp_recheck_apk();
+#endif
+  initialize(s);
   uint8_t code[32], inputs[48]; ndkp_qseg_measure(code, inputs);
   if (!equal(code, s.code, 32) || !equal(inputs, s.inputs, 48)) fail();
   containerDigest(s);
