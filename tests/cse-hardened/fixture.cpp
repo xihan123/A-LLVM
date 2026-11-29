@@ -13,6 +13,9 @@ extern "C" __attribute__((visibility("default"))) const char16_t* get_wide() { r
 extern "C" __attribute__((visibility("default"))) const char* get_lazy_secret() {
   return "NDKP_LAZY_SECRET_7731";
 }
+extern "C" __attribute__((visibility("default"))) const char* get_concurrent_secret() {
+  return "NDKP_CONCURRENT_SECRET_8842";
+}
 extern "C" __attribute__((visibility("default"))) const unsigned char* get_binary() {
   static const unsigned char bytes[] = {0xfe, 0xff, 1};
   return bytes;

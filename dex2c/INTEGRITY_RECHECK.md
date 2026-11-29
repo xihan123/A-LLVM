@@ -1,5 +1,7 @@
 # 显式低频完整性复验（0.1.15-dev，未发布）
 
+当前仓库变更统一为 [p32 未发布候选](../docs/P32_CANDIDATE.md)。下文 p32–p46 分批记录属于历史实验快照，p33–p46 仅为旧批次标识，不是 release；各节“当前/本轮”和验证结论限于原日期与冻结输入，不代表整包当前验收。证据路径、哈希和测量值保留原名。
+
 在初始化、配置提交等低频业务边界显式标记方法：
 
 ```java
@@ -26,12 +28,13 @@ static String commit(String value) { return "committed:" + value; }
 
 - 非分段：入口 → `ndkp_cse_module_recheck` → `ndkp_cse_recheck_module_v1`。guard 对模块描述符五字段
   做 volatile 快照校验，运行时重测本 SO 的 RX 摘要和实时页面权限，认证缓存公开输入的哨兵记录。
-  暖态复验不重读 APK/包名，也不重置 once 或清除已有业务明文。
+  普通 CSE 复验不重读 APK；启用 APK 完整验签后，显式 recheck 还会重新验签完整 APK 集合，
+  检查 anchor 映射来源并核对解压库条目。它不重置 once 或清除已有业务明文。
 - 分段：入口 → `ndkp_cse_module_recheck_v2`（可能内联）→ `ndkp_qseg_recheck`。沿用现有 QSEG 路径，
   重新测量本 SO、重新读取公开输入并检查容器摘要；不能将非分段“不重读 APK”的行为套用于此路径。
 - p31 非分段零 pool：入口/103 构造器 → `ndkp_cse_image_recheck` → `ndkp_cse_recheck_image_v1`。
   runtime 要求自身与 anchor 同库，核对全部登记原描述符、逐个复用 module recheck；完整 APK
-  验签启用时复查原保留的 fd/stat 快照，不重复完整内容验签。runtime OBJECT 必须并入该 SO，
+  验签启用时，每个显式复验都会重新验签保留的完整 APK 集合并检查 anchor maps。runtime OBJECT 必须并入该 SO，
   不支持公共动态 runtime；多个独立 SO 各自保存本库状态。
 
 这些路径均同步执行，成本随本 SO RX / 对应容器大小和登记模块数增长，不承诺固定时延，不适合热路径或 signal handler。

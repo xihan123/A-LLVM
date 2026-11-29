@@ -5,6 +5,7 @@
 #include <string>
 
 using namespace stringarmor::apkcert;
+namespace apkio = stringarmor::apkio;
 extern "C" void ndkp_certbind_mix(uint64_t*, uint64_t*);
 static std::string fixture, maps;
 static unsigned checks;
@@ -56,6 +57,61 @@ static unsigned fdCount() {
     unsigned n = 0; while (readdir(d)) ++n;
     closedir(d); return n;
 }
+static const char* libraryPrefix() {
+#if defined(__aarch64__)
+    return "lib/arm64-v8a/";
+#elif defined(__arm__)
+    return "lib/armeabi-v7a/";
+#elif defined(__x86_64__)
+    return "lib/x86_64/";
+#else
+    return "lib/x86/";
+#endif
+}
+static void expectZipAnchorBounds() {
+    const char* entry = nullptr;
+#if defined(__aarch64__)
+    entry = "lib/arm64-v8a/libowner.so";
+#elif defined(__arm__)
+    entry = "lib/armeabi-v7a/libowner.so";
+#elif defined(__x86_64__)
+    entry = "lib/x86_64/libowner.so";
+#else
+    entry = "lib/x86/libowner.so";
+#endif
+    const int fd = open(file("owner.apk").c_str(), O_RDONLY | O_CLOEXEC);
+    struct stat st{}; assert(fd >= 0 && fstat(fd, &st) == 0);
+    ZipDirectory directory{};
+    assert(zipDirectory<apkio::Posix>(fd, uint64_t(st.st_size), directory));
+    uint8_t footer[24];
+    assert(readAt<apkio::Posix>(fd, directory.offset - sizeof footer, footer, sizeof footer));
+    const uint64_t blockSize = le64(footer);
+    assert(blockSize >= 24 && blockSize <= directory.offset - 8);
+    const uint64_t signedContentEnd = directory.offset - blockSize - 8;
+    ZipLibrary byName{}; bool found = false;
+    assert(zipHasLibrary<apkio::Posix>(fd, uint64_t(st.st_size), entry, found, &byName,
+                                       signedContentEnd) && found && byName.method == 0);
+    assert(byName.offset + byName.compressed == signedContentEnd);
+
+    ZipLibrary byOffset{}; found = false;
+    assert(zipHasLibrary<apkio::Posix>(fd, uint64_t(st.st_size), nullptr, found, &byOffset,
+        signedContentEnd, byName.offset, libraryPrefix()) && found &&
+        byOffset.offset == byName.offset && byOffset.size == byName.size);
+    found = false;
+    assert(zipHasLibrary<apkio::Posix>(fd, uint64_t(st.st_size), nullptr, found, nullptr,
+        signedContentEnd, signedContentEnd, libraryPrefix()) && !found);
+    found = false;
+    assert(zipHasLibrary<apkio::Posix>(fd, uint64_t(st.st_size), "lib/not-the-current-abi/libowner.so",
+        found, nullptr, signedContentEnd) && !found);
+
+    // The local range may end exactly at the signed-content boundary; one byte beyond it fails.
+    found = false;
+    assert(!zipHasLibrary<apkio::Posix>(fd, uint64_t(st.st_size), entry, found, nullptr,
+                                        signedContentEnd - 1));
+    close(fd);
+    std::puts("[ok] signed-content end equality, overrun and unique ABI anchor lookup");
+    ++checks;
+}
 static void expect(const char* name, bool success, const char* digest = "a.sha",
                    uintptr_t anchor = 0x1234) {
     uint8_t out[32], expected[32]; std::memset(out, 0xa5, sizeof out);
@@ -73,6 +129,7 @@ static void expect(const char* name, bool success, const char* digest = "a.sha",
 
 int main(int argc, char** argv) {
     assert(argc == 2); fixture = argv[1];
+    expectZipAnchorBounds();
     const std::string own = row(file("owner.apk"), file("owner.apk"));
     const std::string host = row(file("host.apk"), file("host.apk"), 0x5000);
     maps = host + own; expect("host first, no retained APK fd", true);

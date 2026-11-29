@@ -9,6 +9,14 @@ class Parent { int value(int x) { return x + 11; } }
 class Aa { }
 class BB { }
 
+@dex2c
+class CompactLogic {
+    static int sum(int a, int b) { return a + b; }
+    static String echo(String text) { return text; }
+    synchronized int multiply(int a, int b) { return a * b; }
+    static synchronized Class<?> owner() { return CompactLogic.class; }
+}
+
 class MethodOnly {
     @dex2c static IntUnaryOperator selected(int offset) { return n -> n + offset; }
     static int untouched() { return 123; }
@@ -94,7 +102,7 @@ public class Run {
         for(int i=0;i<firstUse.length;i++) {
             firstUse[i]=new Thread(()->{
                 ready.countDown();
-                try { start.await(); check(logic.recurse(6)==720); }
+                try { start.await(); check(CompactLogic.sum(2,3)==5); check(logic.recurse(6)==720); }
                 catch(Throwable error) { failure.compareAndSet(null,error); }
             });
             firstUse[i].start();
@@ -102,6 +110,8 @@ public class Run {
         ready.await(); start.countDown();
         for(Thread thread:firstUse)thread.join();
         if(failure.get()!=null)throw new AssertionError(failure.get());
+        check(CompactLogic.echo("compact").equals("compact") && new CompactLogic().multiply(6,7)==42);
+        check(CompactLogic.owner()==CompactLogic.class);
         check("sample/Aa".hashCode()=="sample/BB".hashCode() && logic.distinctTypes());
         check(MethodOnly.selected(6).applyAsInt(5)==11 && MethodOnly.untouched()==123);
         check(logic.defaultValue(6)==42 && Defaults.staticValue(9)==7 && logic.callbackDefault(11).applyAsInt(6)==17);

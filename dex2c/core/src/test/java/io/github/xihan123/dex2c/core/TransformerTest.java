@@ -107,6 +107,31 @@ class TransformerTest {
         String original=run(List.of(java,"-Xcheck:jni","-cp",classes+File.pathSeparator+System.getProperty("java.class.path"),"sample.Run"));
         String converted=run(List.of(java,"-Xcheck:jni","-Djava.library.path="+temp,"-cp",result.classes()+File.pathSeparator+System.getProperty("java.class.path"),"sample.Run"));
         assertEquals(original,converted,"JNI diagnostics or semantic differences");
+        if(resource.equals("/fixtures/Run.java")) {
+            Path probe=temp.resolve("RegistrationProbe.java");
+            Files.writeString(probe,"""
+                    import java.lang.reflect.*;
+                    public class RegistrationProbe {
+                        public static void main(String[] args) throws Exception {
+                            Class<?> runtime=Class.forName(args[0]);
+                            Method ensure=runtime.getMethod(args[1],Class.class,String.class,String.class);
+                            for(int i=0;i<2;i++) {
+                                try { ensure.invoke(null,RegistrationProbe.class,"dex2c_test",null); throw new AssertionError("registration failure was cached as success"); }
+                                catch(InvocationTargetException e) {
+                                    if(!(e.getCause() instanceof UnsatisfiedLinkError) || !e.getCause().getMessage().contains("class missing")) throw e;
+                                }
+                            }
+                            Class.forName("sample.Run").getMethod("main",String[].class).invoke(null,(Object)new String[0]);
+                            try { ensure.invoke(null,Class.forName("sample.CompactLogic"),"conflict",null); throw new AssertionError("library conflict accepted"); }
+                            catch(InvocationTargetException e) { if(!(e.getCause() instanceof LinkageError)) throw e; }
+                        }
+                    }
+                    """);
+            assertEquals(0,ToolProvider.getSystemJavaCompiler().run(null,null,null,"-d",temp.toString(),probe.toString()));
+            RuntimeLayout runtime=new RuntimeLayout("dex2c_test","sample/Logic");
+            assertEquals(original,run(List.of(java,"-Xcheck:jni","-Djava.library.path="+temp,"-cp",temp+File.pathSeparator+result.classes()+File.pathSeparator+System.getProperty("java.class.path"),
+                    "RegistrationProbe",runtime.owner.replace('/','.'),runtime.name("ensureRegistered"))));
+        }
     }
     @Test void artifactNamesAndNumericResolversAreCompleteAndDeterministic() throws Exception {
         Path input=compileFixture();
@@ -115,6 +140,9 @@ class TransformerTest {
         assertArrayEquals(Files.readAllBytes(result.classes()),Files.readAllBytes(repeated.classes()));
         try(JarFile jar=new JarFile(result.classes().toFile())) {
             assertNull(jar.getJarEntry(RuntimeLayout.TEMPLATE+".class"));
+            ClassNode compact=new ClassNode();new ClassReader(jar.getInputStream(jar.getJarEntry("sample/CompactLogic.class"))).accept(compact,0);
+            assertEquals(9,compact.methods.size(),"four wrappers and native bridges plus the original constructor");
+            assertNull(Selector.find(compact,RuntimeLayout.resolver(compact.name),"(I)Ljava/lang/Class;"));
             int resolvers=0;
             for(var entry:jar.stream().toList()) {
                 ClassNode node=new ClassNode();new ClassReader(jar.getInputStream(entry)).accept(node,0);
@@ -135,6 +163,28 @@ class TransformerTest {
         String types=Files.readString(result.registration().resolveSibling("dex2c_runtime.cpp"));
         assertTrue(types.contains("sample/Aa")&&types.contains("sample/BB"));
         assertFalse(nativeSource.contains("Java_io_github")||nativeSource.contains("__dex2c"));
+    }
+    @Test void onlyBootstrapTypesAreRemovedFromRelocationResolvers() throws Exception {
+        Path source=temp.resolve("Types.java"),input=Files.createDirectory(temp.resolve("types"));
+        Files.writeString(source,"""
+                package sample;
+                import io.github.xihan123.dex2c.annotation.dex2c;
+                @dex2c class Types {
+                    static Class<?> platform() { return String.class; }
+                    static Class<?> desugared() { return java.time.LocalDate.class; }
+                    private static class Hidden {}
+                    static Class<?> privateType() { return Hidden.class; }
+                }
+                """);
+        assertEquals(0,ToolProvider.getSystemJavaCompiler().run(null,null,null,"-classpath",System.getProperty("java.class.path"),"-d",input.toString(),source.toString()));
+        var result=new Transformer().transform(List.of(input),temp.resolve("types-out"),"types");
+        try(JarFile jar=new JarFile(result.classes().toFile())) {
+            ClassNode owner=new ClassNode();new ClassReader(jar.getInputStream(jar.getJarEntry("sample/Types.class"))).accept(owner,0);
+            MethodNode resolver=Selector.find(owner,RuntimeLayout.resolver(owner.name),"(I)Ljava/lang/Class;");
+            Set<String> literals=new TreeSet<>();
+            for(var instruction:resolver.instructions)if(instruction instanceof LdcInsnNode ldc&&ldc.cst instanceof Type type)literals.add(type.getInternalName());
+            assertEquals(Set.of("java/time/LocalDate","sample/Types$Hidden"),literals);
+        }
     }
     @Test void explicitNativeAndConflictingClassInputsFail() throws Exception {
         ClassWriter writer=new ClassWriter(0);writer.visit(Opcodes.V17,Opcodes.ACC_PUBLIC,"Bad",null,"java/lang/Object",null);

@@ -93,6 +93,8 @@ uint8_t chacha20ByteAt(uint64_t FunctionKey, uint64_t PayloadSeed,
                        uint32_t PayloadIndex);
 
 #include <cstdint>
+#include <algorithm>
+#include <limits>
 #include <functional>
 #include <map>
 #include <set>
@@ -1801,6 +1803,59 @@ bool GOVMTranslator::prescan_supported_ir() {
         return false;
     }
 
+    auto rejectMemoryIR = [&](Instruction &I, StringRef Reason) {
+        errs() << "[VMP Warning] Function '" << F->getName() << "': " << Reason << "\n";
+        errs() << "[VMP Warning]   " << I << "\n";
+        errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
+    };
+    // shortcut: cap the conservative frame bound at 1 MiB until the encoder
+    // uses checked offsets; this also leaves ample headroom for its int cursor.
+    constexpr uint64_t MaxFrameSize = 1ULL << 20;
+    uint64_t allocaCursor = 0;
+    auto addFrameSize = [&](Type *Ty) {
+        if (!Ty->isSized())
+            return false;
+        TypeSize Size = modDataLayout->getTypeAllocSize(Ty);
+        if (Size.isScalable() || Size.getFixedValue() >
+                                     MaxFrameSize - allocaCursor)
+            return false;
+        allocaCursor += Size.getFixedValue();
+        return true;
+    };
+    if (!F->getReturnType()->isVoidTy() && !addFrameSize(F->getReturnType())) {
+        errs() << "[VMP Warning] Function '" << F->getName()
+               << "': return slot exceeds the conservative VM frame limit (1 MiB); skipping VMP.\n";
+        return false;
+    }
+    for (Argument &Arg : F->args()) {
+        if (!addFrameSize(Arg.getType())) {
+            errs() << "[VMP Warning] Function '" << F->getName()
+                   << "': argument slots exceed the conservative VM frame limit (1 MiB); skipping VMP.\n";
+            return false;
+        }
+    }
+    allocaCursor = std::max<uint64_t>(allocaCursor, 16);
+    if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - (pointer_size - 1)) {
+        errs() << "[VMP Warning] Function '" << F->getName()
+               << "': initial VM frame alignment overflows the VM frame offset range; skipping VMP.\n";
+        return false;
+    }
+    allocaCursor = (allocaCursor + pointer_size - 1) / pointer_size * pointer_size;
+    bool allocaOffsetKnown = true;
+    uint64_t frameUpperBound = allocaCursor;
+    auto addFrameBound = [&](uint64_t Size) {
+        if (Size > MaxFrameSize - frameUpperBound)
+            return false;
+        frameUpperBound += Size;
+        return true;
+    };
+    auto addTypeBound = [&](Type *Ty) {
+        if (!Ty->isSized())
+            return false;
+        TypeSize Size = modDataLayout->getTypeAllocSize(Ty);
+        return !Size.isScalable() && addFrameBound(Size.getFixedValue());
+    };
+
     for (BasicBlock &BB : *F) {
         if (bb_count >= MAX_BASIC_BLOCKS) {
             errs() << "[VMP Warning] Function '" << F->getName()
@@ -1816,6 +1871,142 @@ bool GOVMTranslator::prescan_supported_ir() {
                 return false;
             }
             total_instructions++;
+
+            // Keep the upper bound separate from the exact alloca-prefix cursor.
+            if (!I.getType()->isVoidTy() && !addTypeBound(I.getType())) {
+                rejectMemoryIR(I, "instruction result exceeds the conservative VM frame limit (1 MiB)");
+                return false;
+            }
+            SmallVector<Value *, 16> PendingOperands;
+            for (Value *Operand : I.operands())
+                PendingOperands.push_back(Operand);
+            while (!PendingOperands.empty()) {
+                Value *Operand = PendingOperands.pop_back_val();
+                if (Operand->getType()->isSized() && !addTypeBound(Operand->getType())) {
+                    rejectMemoryIR(I, "operand slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                // Covers lazy globals/GEPs, call-address and PHI-forward slots,
+                // including operands of directly lowered constant expressions.
+                if (!addFrameBound(4 * pointer_size)) {
+                    rejectMemoryIR(I, "potential auxiliary slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                if (auto *CE = dyn_cast<ConstantExpr>(Operand))
+                    for (Value *Nested : CE->operands())
+                        PendingOperands.push_back(Nested);
+            }
+
+            if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+                auto *Count = dyn_cast<ConstantInt>(AI->getArraySize());
+                if (!Count || !Count->isOne()) {
+                    rejectMemoryIR(I, "alloca requires a constant allocation count of exactly one");
+                    return false;
+                }
+                if (AI->getParent() != &F->getEntryBlock()) {
+                    rejectMemoryIR(I, "alloca outside the entry block may execute repeatedly");
+                    return false;
+                }
+                if (AI->getAddressSpace() != 0) {
+                    rejectMemoryIR(I, "alloca in a nonzero address space is unsupported by the VM frame");
+                    return false;
+                }
+                if (AI->isUsedWithInAlloca() || AI->isSwiftError()) {
+                    rejectMemoryIR(I, "inalloca and swifterror allocation semantics are unsupported by the VM frame");
+                    return false;
+                }
+                if (!allocaOffsetKnown) {
+                    rejectMemoryIR(I, "cannot prove the encoded frame offset after preceding value or call slots");
+                    return false;
+                }
+                if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - pointer_size) {
+                    rejectMemoryIR(I, "alloca pointer slot overflows the VM frame offset range");
+                    return false;
+                }
+                uint64_t ObjectOffset = allocaCursor + pointer_size;
+                TypeSize ObjectSize = modDataLayout->getTypeAllocSize(AI->getAllocatedType());
+                if (ObjectSize.isScalable() || ObjectSize.getFixedValue() >
+                        static_cast<uint64_t>(std::numeric_limits<int>::max()) - ObjectOffset) {
+                    rejectMemoryIR(I, "alloca object size overflows the VM frame offset range");
+                    return false;
+                }
+                if (!addFrameBound(ObjectSize.getFixedValue() + pointer_size - 1)) {
+                    rejectMemoryIR(I, "alloca and subsequent frame slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                // The wrapper guarantees 16-byte alignment, not alignment of every object.
+                uint64_t RequiredAlignment = std::max<uint64_t>(
+                    AI->getAlign().value(), modDataLayout->getABITypeAlign(AI->getAllocatedType()).value());
+                if (RequiredAlignment > 16 || ObjectOffset % RequiredAlignment != 0) {
+                    rejectMemoryIR(I, "encoded alloca frame offset does not satisfy the requested alignment");
+                    return false;
+                }
+                allocaCursor = ObjectOffset + ObjectSize.getFixedValue();
+                if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - (pointer_size - 1)) {
+                    rejectMemoryIR(I, "alloca end alignment overflows the VM frame offset range");
+                    return false;
+                }
+                allocaCursor = (allocaCursor + pointer_size - 1) / pointer_size * pointer_size;
+            } else if (!I.getType()->isVoidTy()) {
+                allocaOffsetKnown = false;
+            } else {
+                // shortcut: only the exact alloca prefix (and slot-free stores/debug
+                // intrinsics) is modeled; extend alongside the encoder if needed.
+                bool SlotFree = isa<StoreInst>(&I);
+                if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+                    Intrinsic::ID ID = II->getIntrinsicID();
+                    SlotFree = ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end ||
+                               ID == Intrinsic::dbg_declare || ID == Intrinsic::dbg_value ||
+                               ID == Intrinsic::dbg_assign;
+                }
+                for (Value *Op : I.operands()) {
+                    if (isa<ConstantExpr>(Op))
+                        SlotFree = false;
+                    if (isa<StoreInst>(&I) && !isa<ConstantData>(Op) &&
+                        !isa<Argument>(Op) && !isa<AllocaInst>(Op))
+                        SlotFree = false;
+                }
+                allocaOffsetKnown &= SlotFree;
+            }
+            if (auto *LI = dyn_cast<LoadInst>(&I)) {
+                if (LI->isVolatile() || LI->isAtomic()) {
+                    rejectMemoryIR(I, "volatile and atomic loads are not represented by VM load semantics");
+                    return false;
+                }
+                if (LI->getPointerAddressSpace() != 0) {
+                    rejectMemoryIR(I, "load from a nonzero address space is unsupported by the VM");
+                    return false;
+                }
+            }
+            if (auto *SI = dyn_cast<StoreInst>(&I)) {
+                if (SI->isVolatile() || SI->isAtomic()) {
+                    rejectMemoryIR(I, "volatile and atomic stores are not represented by VM store semantics");
+                    return false;
+                }
+                if (SI->getPointerAddressSpace() != 0) {
+                    rejectMemoryIR(I, "store to a nonzero address space is unsupported by the VM");
+                    return false;
+                }
+            }
+            if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
+                rejectMemoryIR(I, "atomic operation rejected: VM atomic ordering, sync scope, alignment, and operation coverage are not proven equivalent");
+                return false;
+            }
+            if (auto *FI = dyn_cast<FenceInst>(&I)) {
+                if (FI->getSyncScopeID() != SyncScope::System &&
+                    FI->getSyncScopeID() != SyncScope::SingleThread) {
+                    rejectMemoryIR(I, "fence with a custom sync scope is not proven equivalent to the VM system fence");
+                    return false;
+                }
+                AtomicOrdering Order = FI->getOrdering();
+                if (Order != AtomicOrdering::Acquire && Order != AtomicOrdering::Release &&
+                    Order != AtomicOrdering::AcquireRelease &&
+                    Order != AtomicOrdering::SequentiallyConsistent) {
+                    rejectMemoryIR(I, "fence ordering must be acquire, release, acq_rel, or seq_cst");
+                    return false;
+                }
+                // The runtime's system seq_cst fence strengthens either built-in scope.
+            }
 
             // EH 指令（含 funclet 变体）→ 拒绝该函数（见上，切片期不做 EH 虚拟化）。
             if (isa<InvokeInst>(&I) || isa<LandingPadInst>(&I) || isa<ResumeInst>(&I) ||

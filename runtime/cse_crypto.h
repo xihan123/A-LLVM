@@ -79,17 +79,23 @@ NDKP_CSE_PRIMITIVE inline void crypt(const uint8_t key[32], const uint8_t nonce[
   wipe(ks, sizeof ks);
 }
 // 26-bit-limb Poly1305; all arithmetic has fixed iteration counts.
-NDKP_CSE_PRIMITIVE inline void poly1305(const uint8_t key[32], const uint8_t* msg, size_t n, uint8_t tag[16]) {
-  const uint32_t r0 = load32(key) & 0x3ffffff;
-  const uint32_t r1 = (load32(key + 3) >> 2) & 0x3ffff03;
-  const uint32_t r2 = (load32(key + 6) >> 4) & 0x3ffc0ff;
-  const uint32_t r3 = (load32(key + 9) >> 6) & 0x3f03fff;
-  const uint32_t r4 = (load32(key + 12) >> 8) & 0x00fffff;
-  uint32_t h0 = 0, h1 = 0, h2 = 0, h3 = 0, h4 = 0;
+struct Poly1305State {
+  uint32_t r[5], h[5];
+  explicit Poly1305State(const uint8_t key[32])
+      : r{load32(key) & 0x3ffffff, (load32(key + 3) >> 2) & 0x3ffff03,
+          (load32(key + 6) >> 4) & 0x3ffc0ff, (load32(key + 9) >> 6) & 0x3f03fff,
+          (load32(key + 12) >> 8) & 0x00fffff}, h{} {}
+};
+// A part ends the primitive message or a separately padded RFC 8439 field.
+NDKP_CSE_PRIMITIVE inline void poly1305_part(Poly1305State& state, const uint8_t* msg, size_t n, bool padded) {
+  const uint32_t& r0 = state.r[0]; const uint32_t& r1 = state.r[1]; const uint32_t& r2 = state.r[2];
+  const uint32_t& r3 = state.r[3]; const uint32_t& r4 = state.r[4];
+  uint32_t& h0 = state.h[0]; uint32_t& h1 = state.h[1]; uint32_t& h2 = state.h[2];
+  uint32_t& h3 = state.h[3]; uint32_t& h4 = state.h[4];
   while (n) {
     uint8_t b[17] = {};
     const size_t take = n < 16 ? n : 16;
-    std::memcpy(b, msg, take); b[take] = 1;
+    std::memcpy(b, msg, take); b[padded ? 16 : take] = 1;
     h0 += load32(b) & 0x3ffffff;
     h1 += (load32(b + 3) >> 2) & 0x3ffffff;
     h2 += (load32(b + 6) >> 4) & 0x3ffffff;
@@ -109,6 +115,10 @@ NDKP_CSE_PRIMITIVE inline void poly1305(const uint8_t key[32], const uint8_t* ms
     h0 += c * 5; c = h0 >> 26; h0 &= 0x3ffffff; h1 += c;
     msg += take; n -= take; wipe(b, sizeof b);
   }
+}
+NDKP_CSE_PRIMITIVE inline void poly1305_finish(Poly1305State& state, const uint8_t key[32], uint8_t tag[16]) {
+  uint32_t& h0 = state.h[0]; uint32_t& h1 = state.h[1]; uint32_t& h2 = state.h[2];
+  uint32_t& h3 = state.h[3]; uint32_t& h4 = state.h[4];
   uint32_t c = h1 >> 26; h1 &= 0x3ffffff; h2 += c;
   c = h2 >> 26; h2 &= 0x3ffffff; h3 += c;
   c = h3 >> 26; h3 &= 0x3ffffff; h4 += c;
@@ -131,6 +141,12 @@ NDKP_CSE_PRIMITIVE inline void poly1305(const uint8_t key[32], const uint8_t* ms
   store32(tag + 8, uint32_t(f));
   f = uint64_t(uint32_t(h3 >> 18 | h4 << 8)) + load32(key + 28) + (f >> 32);
   store32(tag + 12, uint32_t(f));
+  wipe(&state, sizeof state);
+}
+NDKP_CSE_PRIMITIVE inline void poly1305(const uint8_t key[32], const uint8_t* msg, size_t n, uint8_t tag[16]) {
+  Poly1305State state(key);
+  poly1305_part(state, msg, n, false);
+  poly1305_finish(state, key, tag);
 }
 NDKP_CSE_PRIMITIVE inline void auth(const uint8_t key[32], const uint8_t nonce[12],
                  const uint8_t* aad, size_t an, const uint8_t* data, size_t n, uint8_t tag[16]) {
@@ -139,15 +155,14 @@ NDKP_CSE_PRIMITIVE inline void auth(const uint8_t key[32], const uint8_t nonce[1
   const size_t aad_size = (an + 15) / 16 * 16;
   const size_t data_size = (n + 15) / 16 * 16;
   if (aad_size > max_size - data_size || aad_size + data_size > max_size - 16) std::abort();
-  const size_t mac_size = aad_size + data_size + 16;
-  std::vector<uint8_t> mac(mac_size, 0);
-  if (an) std::memcpy(mac.data(), aad, an);
-  const size_t offset = aad_size;
-  if (n) std::memcpy(mac.data() + offset, data, n);
-  store64(mac.data() + mac.size() - 16, an); store64(mac.data() + mac.size() - 8, n);
+  uint8_t lengths[16]; store64(lengths, an); store64(lengths + 8, n);
   uint8_t first[64]; block(key, nonce, 0, first);
-  poly1305(first, mac.data(), mac.size(), tag);
-  wipe(first, sizeof first); wipe(mac.data(), mac.size());
+  Poly1305State state(first);
+  poly1305_part(state, aad, an, true);
+  poly1305_part(state, data, n, true);
+  poly1305_part(state, lengths, sizeof lengths, false);
+  poly1305_finish(state, first, tag);
+  wipe(first, sizeof first); wipe(lengths, sizeof lengths);
 }
 inline void seal(const uint8_t key[32], const uint8_t nonce[12], const uint8_t* aad,
                  size_t an, uint8_t* data, size_t n, uint8_t tag[16]) {
@@ -160,26 +175,30 @@ NDKP_CSE_CORE inline bool open(const uint8_t key[32], const uint8_t nonce[12], c
   if (ok) crypt(key, nonce, data, n);
   return ok;
 }
-NDKP_CSE_PRIMITIVE inline void hmac(const uint8_t* key, size_t kn, const uint8_t* msg, size_t n, uint8_t out[32]) {
-  uint8_t k[64] = {}, outer[96];
-  if (kn > 64) stringarmor::sha2::sha256(key, kn, k);
-  else if (kn) std::memcpy(k, key, kn);
+// The optional second message part is HKDF's final counter byte.
+NDKP_CSE_PRIMITIVE inline void hmac_parts(const uint8_t* key, size_t kn, const uint8_t* msg, size_t n,
+                                        const uint8_t* suffix, size_t sn, uint8_t out[32]) {
   const size_t max_size = (std::numeric_limits<size_t>::max)();
-  if (n > max_size - 64) std::abort();
-  const size_t inner_size = 64 + n;
-  std::vector<uint8_t> inner(inner_size);
-  for (unsigned i = 0; i < 64; ++i) { inner[i] = k[i] ^ 0x36; outer[i] = k[i] ^ 0x5c; }
-  if (n) std::memcpy(inner.data() + 64, msg, n);
-  stringarmor::sha2::sha256(inner.data(), inner.size(), outer + 64);
-  stringarmor::sha2::sha256(outer, sizeof outer, out);
-  wipe(k, sizeof k); wipe(outer, sizeof outer); wipe(inner.data(), inner.size());
+  if (n > max_size - 64 || sn > max_size - 64 - n) std::abort();
+  uint8_t k[64] = {}, outer[96];
+  if (kn > 64) stringarmor::sha2::sha256_sensitive(key, kn, k);
+  else if (kn) std::memcpy(k, key, kn);
+  for (unsigned i = 0; i < 64; ++i) { outer[i] = k[i] ^ 0x5c; k[i] ^= 0x36; }
+  const stringarmor::sha2::detail::Sha256Parts parts = {{k, msg, suffix}, {64, n, sn}};
+  stringarmor::sha2::sha256_sensitive_parts(parts, 64 + n + sn, outer + 64);
+  stringarmor::sha2::sha256_sensitive(outer, sizeof outer, out);
+  wipe(k, sizeof k); wipe(outer, sizeof outer);
+}
+NDKP_CSE_PRIMITIVE inline void hmac(const uint8_t* key, size_t kn, const uint8_t* msg, size_t n, uint8_t out[32]) {
+  hmac_parts(key, kn, msg, n, nullptr, 0, out);
 }
 NDKP_CSE_PRIMITIVE inline void hkdf(const uint8_t* ikm, size_t n, const uint8_t salt[32],
                  const uint8_t* info, size_t in, uint8_t out[32]) {
+  if (in > (std::numeric_limits<size_t>::max)() - 65) std::abort();
   uint8_t prk[32]; hmac(salt, 32, ikm, n, prk);
-  std::vector<uint8_t> expanded(info, info + in); expanded.push_back(1);
-  hmac(prk, 32, expanded.data(), expanded.size(), out);
-  wipe(prk, sizeof prk); wipe(expanded.data(), expanded.size());
+  const uint8_t counter = 1;
+  hmac_parts(prk, 32, info, in, &counter, 1, out);
+  wipe(prk, sizeof prk);
 }
 // Wire layout: fixed 256-byte module header, then [capacity:u32, nonce:12,
 // tag:16, ciphertext:capacity]. All integers little-endian; no native structs.

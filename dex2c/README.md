@@ -1,8 +1,9 @@
 # dex2c：Java/Kotlin 方法保护
 
 当前源码为 **`0.1.15-dev`，未发布**；使用本地 composite build / staging，不能据此假定远端 Maven 已可下载。
+工具链和 runtime 的全部未提交增量统一归入 [p32 未发布候选](../docs/P32_CANDIDATE.md)。旧文档中的 p33–p46 是历史实验批次，不是 release；历史测量只对应各自冻结输入，当前整包验收状态见候选汇总。
 本轮新增默认关闭、仅显式方法生效的 `@dex2c(integrityRecheck = true)`，接线、冻结要求和边界见
-[低频完整性复验](INTEGRITY_RECHECK.md)。工具链仍为 p19 开发态；以下 `0.1.14` 发布记录属于历史基线。
+[低频完整性复验](INTEGRITY_RECHECK.md)。工具链当前为 p32 未发布候选；以下 `0.1.14` 发布记录属于历史基线。
 
 正式版本号 `0.1.14` 同步发布 `io.github.xihan123.dex2c` 和独立的 `io.github.xihan123.strings` 插件：字符串插件将指定包内的 Java/Kotlin
 字符串抽取到 native，业务方法继续运行在 ART，可与 dex2c 共用一个 SO。
@@ -212,7 +213,7 @@ class Example {
 
 Java 异常检查、catch 顺序和 finally 分支在受保护函数内，无 C++ try/catch。运行时处理整数溢出、掩码移位、除零、浮点饱和转换、null、数组边界和对象身份；String 构造使用 ART 支持的 `NewObjectA` 路径。
 
-每个保护类保留一个短名的数字索引解析方法，使用类字面量适配 LSPosed 在加载 DEX 时对 API 类型的重命名；DEX 不再重复保存明文类名比较表。精确名称到索引的映射在 native 的一段 CSE 加密数据中，不使用可能冲突的类名哈希。类型和描述符缓存按实际保护类隔离，宿主传入的 ClassLoader 和反射对象按原代码使用。
+数字索引解析方法只为需要可重命名类型的保护类生成。声明类自身直接使用注册时的 `Class`；稳定的 `java.lang` 基础类型按原 ClassLoader 解析，空类型表不再生成辅助方法。其他类型仍使用声明类内的类字面量，适配 LSPosed 类型重命名及 D8 core-library desugaring。精确名称到索引的映射在 native 的一段 CSE 加密数据中，不使用可能冲突的类名哈希。类型和描述符缓存按实际保护类隔离。完成注册后的检查和缓存读取不再获取全运行时锁，冷注册成功后才发布完成状态，失败可以重试。
 
 0.1.2 将运行时类、lambda 工厂及 SO 改为无固定品牌前缀的名称，并从转换后的 class 删除选择注解。`JNI_OnLoad` 只注册产物自身的运行时入口，业务类仍在第一次调用时注册。数字到 Class 的对应关系、类型签名和 native 声明仍可分析；这些改名与压缩不增加密码学强度。
 
@@ -237,6 +238,29 @@ Java 异常检查、catch 顺序和 finally 分支在受保护函数内，无 C+
 对通用数组/数值实现重复平坦化造成膨胀。A-LLVM 证书与 CSE 运行时独立编译，随插件分发。
 链接启用 sections/GC、限制导出表，然后封装 → strip（删除 `.comment`）→ 验证封装与逐方法字节码。
 证书定位以本 SO 为锚点，在 Xposed 宿主中绑定模块 APK；不绑定宿主证书或宿主包名。
+
+以下记录早期字符串实验的变化及冻结测量。当前 p32 还包含后续 BSS、JNI 创建尾部合并、流式密码/RX 和 APK 来源绑定等优化，完整范围见 [p32 汇总](../docs/P32_CANDIDATE.md)；下述 `.s1` 与认证复制描述限于当时快照。
+
+早期 p32 实验将 hardened CSE 的逐记录解码 helper 合并为每编译单元一个，保留每记录独立
+缓冲区、一次解码状态和原调用位置；实测体积与性能边界见 [字符串验证记录](STRINGS_VALIDATION.md)。
+历史批次 p33进一步复用注册内同次已认证的映像测量，保留输入前后测量和显式 checkpoint 复验；
+单设备首读基准有所下降，历史性能预算仍未通过。
+历史批次 p34在 Android arm64 的完整 APK 验签中启用 Mbed TLS 已有的 SHA2 能力检测：
+HWCAP 支持时使用硬件 SHA256，否则使用原标量实现。APK 内容摘要、签名算法验证、证书绑定
+及后续文件身份复验保留；普通 CSE 与 QSEG 的认证和解码流程未变。
+历史批次 p35让 QSEG 的未压缩块直接读入尚未发布的 RW 输出映射，在原位置认证后解密，
+全部 chunk 成功后才改为只读并发布。压缩块仍使用原临时缓冲区与 inflate；根密钥、
+逐块派生、AEAD 和资源生命周期保留。此改动移除一份临时明文副本，认证内部仍有数据复制。
+固定对象对照、冷资源测量与边界见 [字符串验证记录](STRINGS_VALIDATION.md)。
+
+历史批次 p36按每条字符串实际 JNI 字节数选择较小的 MUTF8 或 UTF16，空串保留 CSE 所需的
+非零 sentinel，MUTF8 复用既有编码器并通过 `NewStringUTF` 创建 Java 字符串。三个 QD
+输入的 native 对象合计减少 273,152 bytes，CSE 密文和解码 buffer 容量各减少 124,544 bytes；
+buffer 位于 `.s1` PROGBITS，不能将其等同于 BSS/PSS 实测。scoped CSE 在私有 RW 映射中
+认证、解密并前移 payload，擦除尾部后才设为只读，移除每个 lease 的明文 heap 分配；
+普通缓存、AEAD、独立 VM 映射和 JNI bridge 保留。认证内部仍复制密文，此改动不增强密码算法，
+也没有加速结论。普通 CSE/QSEG 固定对象体积、真实签名 scoped 验证和边界见
+[字符串验证记录](STRINGS_VALIDATION.md)。
 
 0.1.3 要求 p11 的 `-irobf-vmp-post` 能力。它在优化后处理 VMP 入口和 `.s0` 全部函数：
 展开 switch，将条件分支改为间接跳转，使用随机排列、加密的函数内相对偏移表减少动态重定位。

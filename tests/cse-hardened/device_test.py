@@ -37,6 +37,10 @@ def main():
     ext = ".exe" if os.name == "nt" else ""
     prebuilt = args.ndk.resolve() / "toolchains/llvm/prebuilt" / host
     clang = args.clang.resolve() if args.clang else prebuilt / f"bin/clang{ext}"
+    version = re.search(r"\bclang version (\d+)\.", run(clang, "--version").stdout)
+    if not version:
+        raise RuntimeError("cannot determine Clang major version")
+    llvm_major = int(version[1])
     resource = max((prebuilt / "lib/clang").iterdir(), key=lambda p: int(p.name))
     common = ["--target=aarch64-linux-android21", f"--sysroot={prebuilt / 'sysroot'}",
               "-resource-dir", resource, f"-B{prebuilt / 'bin'}", "-std=c++17", "-fPIC"]
@@ -122,6 +126,29 @@ def main():
                 guard = re.search(r"define private void @ndkp_cse_module_decode.*?^}", ir, re.M | re.S)
                 if not guard or guard[0].count("load volatile") != 5 or 'section ".text.ndkp.cse.regions"' not in ir:
                     raise RuntimeError("missing module guard or authenticated region table")
+                lazy = re.search(r"^define [^\n]*@get_lazy_secret\(.*?^}", ir, re.M | re.S)[0]
+                if llvm_major >= 21:
+                    shared = re.findall(r"^define private void @ndkp_decrypt_string_hardened\(ptr (%[\w.]+), ptr (%[\w.]+), ptr (%[\w.]+)\).*?^}", ir, re.M | re.S)
+                    assert len(shared) == 1 and not re.search(r"^define [^\n]*@ndkp_decrypt_string_[0-9a-f]+\(", ir, re.M)
+                    helper = re.search(r"^define private void @ndkp_decrypt_string_hardened\(.*?^}", ir, re.M | re.S)[0]
+                    destination, state, region = shared[0]
+                    assert re.search(r"cmpxchg ptr " + re.escape(state) + r", i32 0, i32 1 acquire monotonic", helper)
+                    assert re.search(r"store atomic i32 2, ptr " + re.escape(state) + r" release", helper)
+                    assert "call void @ndkp_cse_module_decode(ptr " + destination + ", ptr " + region + ")" in helper
+                    calls = re.findall(r"call void @ndkp_decrypt_string_hardened\(ptr @(dec[\w.$]+), ptr @(dec_status_[\w.$]+),", lazy)
+                    assert len(calls) == 1 and calls[0][1] == "dec_status_" + calls[0][0][3:], lazy
+                else:
+                    assert llvm_major == 20, llvm_major
+                    helpers = {}
+                    for match in re.finditer(r"^define private void @(ndkp_decrypt_string_[0-9a-f]+)\(ptr (%[\w.]+), ptr %[\w.]+\).*?^}", ir, re.M | re.S):
+                        helper = match[0]
+                        state = re.search(r"cmpxchg ptr @(dec_status_[\w.$]+), i32 0, i32 1 acquire monotonic", helper)
+                        assert state, helper
+                        assert "store atomic i32 2, ptr @" + state[1] + " release" in helper
+                        assert "call void @ndkp_cse_module_decode(ptr " + match[2] + ", ptr " in helper
+                        helpers[match[1]] = state[1]
+                    calls = re.findall(r"call void @(ndkp_decrypt_string_[0-9a-f]+)\(ptr @(dec[\w.$]+),", lazy)
+                    assert len(calls) == 1 and helpers.get(calls[0][0]) == "dec_status_" + calls[0][1][3:], lazy
 
             def execute(path, success, name=None):
                 if args.compile_only:

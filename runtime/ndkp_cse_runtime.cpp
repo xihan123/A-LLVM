@@ -92,16 +92,8 @@ int hashImage(dl_phdr_info* image, size_t, void* opaque) {
     Raw::finish(maps);
     if (!readable) return 0;
     const auto* source = reinterpret_cast<const volatile uint8_t*>(image->dlpi_addr + p.p_vaddr);
-    std::vector<uint8_t> bytes(size_t(p.p_filesz));
-    for (size_t j = 0; j < bytes.size(); ++j) bytes[j] = source[j];
-    // Match the sealer's strip-stable ELF-header canonicalization.
-    for (size_t absolute : {size_t(40), size_t(41), size_t(42), size_t(43), size_t(44),
-         size_t(45), size_t(46), size_t(47), size_t(58), size_t(59), size_t(60),
-         size_t(61), size_t(62), size_t(63)})
-      if (absolute >= p.p_offset && absolute - p.p_offset < bytes.size())
-        bytes[absolute - p.p_offset] = 0;
     uint8_t entry[48]; store64(entry, p.p_vaddr); store64(entry + 8, p.p_filesz);
-    stringarmor::sha2::sha256(bytes.data(), bytes.size(), entry + 16);
+    stringarmor::sha2::sha256_rx(source, size_t(p.p_filesz), p.p_offset, entry + 16);
     material.insert(material.end(), entry, entry + sizeof entry);
     ++executable;
   }
@@ -180,17 +172,57 @@ bool sameImage(const Image& a, const Image& b) {
   return a.base == b.base && a.headers == b.headers && a.headerCount == b.headerCount;
 }
 
-bool contains(const Image& image, const void* pointer, size_t length) {
+bool contains(const Image& image, const void* pointer, size_t length, uint32_t flags = 0) {
   if (!pointer || !length) return false;
   const uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
   for (unsigned i = 0; i < image.headerCount; ++i) {
     const auto& p = image.headers[i];
     if (p.p_vaddr > UINTPTR_MAX - image.base || p.p_memsz > UINTPTR_MAX - (image.base + p.p_vaddr)) return false;
     const uintptr_t start = image.base + p.p_vaddr;
-    if (p.p_type == PT_LOAD && address >= start && address - start <= p.p_memsz &&
+    if (p.p_type == PT_LOAD && (p.p_flags & flags) == flags &&
+        address >= start && address - start <= p.p_memsz &&
         length <= p.p_memsz - (address - start)) return true;
   }
   return false;
+}
+
+// Preserve the pre-p44 ownership contract without repeating RX hashing.  A
+// fresh image is still measured once by measureAnchor(); these probes only
+// walk loader PHDRs and require each sensitive address to have exactly one
+// PT_LOAD owner, which must be that same image.
+struct OwnerProbe {
+  uintptr_t address;
+  unsigned matches = 0;
+  uintptr_t base = 0;
+  const Elf64_Phdr* headers = nullptr;
+  unsigned headerCount = 0;
+};
+
+int locateOwner(dl_phdr_info* image, size_t, void* opaque) {
+  auto& probe = *static_cast<OwnerProbe*>(opaque);
+  bool owner = false;
+  for (unsigned i = 0; i < image->dlpi_phnum; ++i) {
+    const auto& p = image->dlpi_phdr[i];
+    if (p.p_vaddr > UINTPTR_MAX - image->dlpi_addr ||
+        p.p_memsz > UINTPTR_MAX - (image->dlpi_addr + p.p_vaddr)) return 0;
+    if (p.p_type == PT_LOAD && probe.address >= image->dlpi_addr + p.p_vaddr &&
+        probe.address - (image->dlpi_addr + p.p_vaddr) < p.p_memsz) owner = true;
+  }
+  if (!owner) return 0;
+  ++probe.matches;
+  if (probe.matches == 1) {
+    probe.base = image->dlpi_addr;
+    probe.headers = image->dlpi_phdr;
+    probe.headerCount = image->dlpi_phnum;
+  }
+  return 0;
+}
+
+void requireUniqueOwner(const Image& expected, const void* address) {
+  OwnerProbe probe{reinterpret_cast<uintptr_t>(address)};
+  if (!address || dl_iterate_phdr(locateOwner, &probe) != 0 || probe.matches != 1 ||
+      probe.base != expected.base || probe.headers != expected.headers ||
+      probe.headerCount != expected.headerCount) fail();
 }
 
 struct Context {
@@ -261,7 +293,7 @@ CheckedRegion checkedRegion(const ModuleV1* module, const RegionV1* region) {
   return {record, ordinal, capacity, encoding};
 }
 
-void decodeRegion(uint8_t* out, const ModuleV1* module, const CheckedRegion& region) {
+void decodeRegion(uint8_t* out, uint8_t* plain, const ModuleV1* module, const CheckedRegion& region) {
   const uint8_t* blob = module->blob;
   const uint8_t* cache = module->cache;
   const uint8_t* record = region.record;
@@ -270,16 +302,16 @@ void decodeRegion(uint8_t* out, const ModuleV1* module, const CheckedRegion& reg
   uint8_t key[32], associated[40];
   derive(blob, cache + 4, cache + 36, key);
   aad(blob, ordinal, capacity, associated);
-  std::vector<uint8_t> plain(record + 32, record + 32 + capacity);
-  const bool valid = open(key, record + 4, associated, sizeof associated, plain.data(), plain.size(), record + 16);
+  const bool valid = open(key, record + 4, associated, sizeof associated, plain, capacity, record + 16);
   wipe(key, sizeof key);
-  const uint32_t length = load32(plain.data());
-  bool metadata = valid && length <= outCapacity && load32(plain.data() + 4) == encoding &&
-      load32(plain.data() + 8) == ordinal && load32(plain.data() + 12) == 0 &&
+  const uint32_t length = load32(plain);
+  bool metadata = valid && length <= outCapacity && load32(plain + 4) == encoding &&
+      load32(plain + 8) == ordinal && load32(plain + 12) == 0 &&
       (encoding == 1 || encoding == 2) && length % encoding == 0;
-  if (!metadata) { wipe(plain.data(), plain.size()); fail(); }
-  std::memcpy(out, plain.data() + 16, length);
-  wipe(plain.data(), plain.size());
+  if (!metadata) { wipe(plain, capacity); fail(); }
+  std::memmove(out, plain + 16, length);
+  if (out == plain) wipe(plain + length, capacity - length);
+  else wipe(plain, capacity);
 }
 } // namespace
 
@@ -288,7 +320,9 @@ void decodeRegion(uint8_t* out, const ModuleV1* module, const CheckedRegion& reg
 extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_decode_region_v1(
     uint8_t* out, const ndkp_cse::ModuleV1* module, const ndkp_cse::RegionV1* region) {
   if (!out) fail();
-  decodeRegion(out, module, checkedRegion(module, region));
+  const CheckedRegion checked = checkedRegion(module, region);
+  std::vector<uint8_t> plain(checked.record + 32, checked.record + 32 + checked.capacity);
+  decodeRegion(out, plain.data(), module, checked);
 }
 
 extern "C" __attribute__((visibility("hidden"))) uint8_t* ndkp_cse_acquire_region_v1(
@@ -298,11 +332,12 @@ extern "C" __attribute__((visibility("hidden"))) uint8_t* ndkp_cse_acquire_regio
   const CheckedRegion checked = checkedRegion(module, region);
   const long page = sysconf(_SC_PAGESIZE);
   if (page <= 0 || (page & (page - 1))) fail();
-  const size_t mapped = (size_t(checked.capacity - 16) + size_t(page) - 1) & ~(size_t(page) - 1);
+  const size_t mapped = (size_t(checked.capacity) + size_t(page) - 1) & ~(size_t(page) - 1);
   void* allocation = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   if (allocation == MAP_FAILED) fail();
   auto* data = static_cast<uint8_t*>(allocation);
-  decodeRegion(data, module, checked);
+  std::memcpy(data, checked.record + 32, checked.capacity);
+  decodeRegion(data, data, module, checked);
   if (mprotect(data, mapped, PROT_READ) != 0) fail();
   lease->data = data;
   lease->mapped = mapped;
@@ -323,13 +358,20 @@ extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_release_region_v1
   lease->state = 2;
 }
 
-extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_recheck_module_v1(
-    const ndkp_cse::ModuleV1* module) {
+static void validateModuleImage(const Image& image, const ndkp_cse::ModuleV1* module) {
+  const size_t regionsSize = size_t(module->count) * sizeof(RegionV1);
+  if (!contains(image, module->blob, module->total) ||
+      !contains(image, module->cache, 84) ||
+      !contains(image, module->regions, regionsSize, PF_R | PF_X)) fail();
+}
+
+static Image recheckModule(const ndkp_cse::ModuleV1* module, const Image* fresh = nullptr) {
   if (!module || !module->blob || !module->cache || !module->regions ||
       module->total < HeaderSize || module->total > (1u << 28) ||
       module->count < 2 || module->count > (module->total - HeaderSize) / 64) fail();
   initialize(module);
-  const Image image = measure(module);
+  const Image image = fresh ? *fresh : measure(module);
+  if (fresh) validateModuleImage(image, module);
   if (!equal(image.digest, module->blob + 152, 32) ||
       !equal(image.digest, module->cache + 4, 32)) fail();
   // Authenticate cached inputs against the final (unused decoy) record. The
@@ -339,15 +381,23 @@ extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_recheck_module_v1
   std::vector<uint8_t> scratch(sentinel->out_capacity);
   ndkp_cse_decode_region_v1(scratch.data(), module, sentinel);
   wipe(scratch.data(), scratch.size());
+  return image;
+}
+
+extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_recheck_module_v1(
+    const ndkp_cse::ModuleV1* module) {
+  recheckModule(module);
+#if defined(NDKP_APK_VERIFY)
+  ndkp_recheck_apk();
+#endif
 }
 
 extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_register_module_v1(
     const ndkp_cse::ModuleV1* module, const ndkp_cse::ModuleV1* descriptor) {
   // Authenticate before publishing. Registration runs after the APK verifier's 101 constructor.
-  ndkp_cse_recheck_module_v1(module);
-  const Image owner = measure(module);
-  const Image runtime = measureAnchor(reinterpret_cast<const void*>(&ndkp_cse_register_module_v1));
-  if (!sameImage(owner, runtime) || !contains(owner, descriptor, sizeof *descriptor) ||
+  const Image owner = recheckModule(module);
+  if (!contains(owner, reinterpret_cast<const void*>(&ndkp_cse_register_module_v1), 1, PF_R | PF_X) ||
+      !contains(owner, descriptor, sizeof *descriptor) ||
       !contains(owner, module->blob, module->total) || !contains(owner, module->cache, 84)) fail();
   Context context{*module, descriptor, owner};
   checkedSnapshot(context);
@@ -364,8 +414,10 @@ extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_recheck_image_v1(
   if (checkingImage) fail();
   checkingImage = true;
   const Image image = measureAnchor(anchor);
-  const Image runtime = measureAnchor(reinterpret_cast<const void*>(&ndkp_cse_recheck_image_v1));
-  if (!sameImage(image, runtime) || pthread_mutex_lock(&contextsMutex)) fail();
+  if (!contains(image, reinterpret_cast<const void*>(&ndkp_cse_recheck_image_v1), 1,
+                PF_R | PF_X)) fail();
+  requireUniqueOwner(image, reinterpret_cast<const void*>(&ndkp_cse_recheck_image_v1));
+  if (pthread_mutex_lock(&contextsMutex)) fail();
   // Loader iteration and APK checks must not run while holding the registry lock.
   const auto entries = contexts();
   if (pthread_mutex_unlock(&contextsMutex)) fail();
@@ -373,12 +425,11 @@ extern "C" __attribute__((visibility("hidden"))) void ndkp_cse_recheck_image_v1(
   for (const auto& entry : entries) {
     if (!sameImage(image, entry.owner)) fail();
     const ModuleV1 snapshot = checkedSnapshot(entry);
-    ndkp_cse_recheck_module_v1(&snapshot);
+    requireUniqueOwner(image, snapshot.blob);
+    recheckModule(&snapshot, &image);
   }
 #if defined(NDKP_APK_VERIFY)
-  // Reuse retained APK/library/directory fd snapshots; no second full APK scan.
-  uint8_t certificate[32]; ndkp_verified_apk(certificate, nullptr);
-  wipe(certificate, sizeof certificate);
+  ndkp_recheck_apk();
 #endif
   checkingImage = false;
 }

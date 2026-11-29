@@ -15,6 +15,12 @@ public final class Entry extends XposedModule {
             return;
         }
         try {
+            if (BuildConfig.APK_INTEGRITY_RECHECK) {
+                int result = ProtectedArithmetic.integrityCheckpoint();
+                Log.i(TAG, "apk-integrity-checkpoint result=" + result
+                        + " pid=" + android.os.Process.myPid()
+                        + " package=" + param.getPackageName());
+            }
             Class<?> probe = Class.forName(HOST_PACKAGE + ".Probe", false, param.getClassLoader());
             hook(probe.getDeclaredMethod("calculate", int.class, int.class, int.class),
                     args -> ProtectedArithmetic.calculate((int) args[0], (int) args[1], (int) args[2]));

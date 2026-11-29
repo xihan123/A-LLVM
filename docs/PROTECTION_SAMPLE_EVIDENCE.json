@@ -1,0 +1,442 @@
+{
+  "schemaVersion": 1,
+  "observedDate": "2026-11-29",
+  "scope": "Read-only static reference; not commercial protection efficacy, runtime reachability or signature validity testing",
+  "apkMetadata": [
+    {
+      "workspace": "vcbraciu",
+      "package": "com.xhey.xcamera",
+      "versionName": "v3.0.505.1",
+      "versionCode": 30050501,
+      "dexEntries": 15,
+      "classes": 118043,
+      "signingSchemesMetadata": [
+        "V1",
+        "V2",
+        "V3"
+      ],
+      "certificateSha256": "a6d2bfd3a065bd7663c1ad4b1ac81aefa7b03d55df0aaf9ffcc9a7b773a06330",
+      "applicationClass": "com.xhey.xcamera.TodayApplication",
+      "fullApkSha256": null,
+      "signatureValidityVerified": false
+    },
+    {
+      "workspace": "9em0n7bs",
+      "package": "com.qidian.QDReader",
+      "versionName": "7.9.486",
+      "versionCode": 2026,
+      "dexEntries": 12,
+      "classes": 72445,
+      "signingSchemesMetadata": [
+        "V1",
+        "V2"
+      ],
+      "certificateSha256": "675e09c940ea63c6fde1552eb8c868743335df7fa60f1ef864ebc13612cc957e",
+      "applicationClass": "com.qidian.QDReader.QDApplication",
+      "fullApkSha256": null,
+      "signatureValidityVerified": false
+    }
+  ],
+  "libraries": [
+    {
+      "workspaceId": "vcbraciu",
+      "entry": "lib/arm64-v8a/libshell-superv.com.xhey.xcamera.so",
+      "bytes": 742592,
+      "sha256": "e7caf6d752a8b85b4e022c8f990cb2b12376fd15002a5e07563c6f0d241220a1",
+      "ida": 1,
+      "idaSha256": "e7caf6d752a8b85b4e022c8f990cb2b12376fd15002a5e07563c6f0d241220a1",
+      "exactMatch": true,
+      "completeRead": true,
+      "reads": 12,
+      "idaInputPath": "H:\\Tmp\\今日水印相机\\v3.0.500.8_30050008\\libshell-superv.com.xhey.xcamera.so",
+      "identifiedFunctions": 775,
+      "imports": 146,
+      "idbPatchAudit": {
+        "idbInputSha256": "e7caf6d752a8b85b4e022c8f990cb2b12376fd15002a5e07563c6f0d241220a1",
+        "patchedByteCount": 0
+      }
+    },
+    {
+      "workspaceId": "vcbraciu",
+      "entry": "lib/arm64-v8a/libshell-supervbasic.com.xhey.xcamera.so",
+      "bytes": 1266120,
+      "sha256": "0f30b8fc487c9aac8cd57e0935fe191bc1b9e8f712e46b6a8e843ee7ad9a17fc",
+      "ida": 2,
+      "idaSha256": "0f30b8fc487c9aac8cd57e0935fe191bc1b9e8f712e46b6a8e843ee7ad9a17fc",
+      "exactMatch": true,
+      "completeRead": true,
+      "reads": 20,
+      "idaInputPath": "H:\\Tmp\\今日水印相机\\v3.0.500.8_30050008\\libshell-supervbasic.com.xhey.xcamera.so",
+      "identifiedFunctions": 3533,
+      "imports": 2,
+      "idbPatchAudit": {
+        "idbInputSha256": "0f30b8fc487c9aac8cd57e0935fe191bc1b9e8f712e46b6a8e843ee7ad9a17fc",
+        "patchedByteCount": 0
+      }
+    },
+    {
+      "workspaceId": "9em0n7bs",
+      "entry": "lib/arm64-v8a/libjiagu_vip.so",
+      "bytes": 1011328,
+      "sha256": "19023a434eba5cce419a48b086dce91b319e467f328fb3badb5f8d7ea5ac5709",
+      "ida": 3,
+      "idaSha256": "19023a434eba5cce419a48b086dce91b319e467f328fb3badb5f8d7ea5ac5709",
+      "exactMatch": true,
+      "completeRead": true,
+      "reads": 16,
+      "idaInputPath": "f:\\Users\\MissYang\\Downloads\\起点读书_7.9.486_2026\\lib\\arm64-v8a\\libjiagu_vip.so",
+      "identifiedFunctions": 454,
+      "imports": 91,
+      "idbPatchAudit": {
+        "idbInputSha256": "19023a434eba5cce419a48b086dce91b319e467f328fb3badb5f8d7ea5ac5709",
+        "patchedByteCount": 0
+      }
+    },
+    {
+      "workspaceId": "9em0n7bs",
+      "entry": "lib/arm64-v8a/libmsaoaidauth.so",
+      "bytes": 421888,
+      "sha256": "878ce89c1feaabec6e9eb92d4fac1943d2dcd46375a07e9445216eec2d082ebb",
+      "ida": 4,
+      "idaSha256": "878ce89c1feaabec6e9eb92d4fac1943d2dcd46375a07e9445216eec2d082ebb",
+      "exactMatch": true,
+      "completeRead": true,
+      "reads": 7,
+      "idaInputPath": "f:\\Users\\MissYang\\Downloads\\起点读书_7.9.486_2026\\lib\\arm64-v8a\\libmsaoaidauth.so",
+      "identifiedFunctions": 733,
+      "imports": 101,
+      "idbPatchAudit": {
+        "idbInputSha256": "878ce89c1feaabec6e9eb92d4fac1943d2dcd46375a07e9445216eec2d082ebb",
+        "patchedByteCount": 0
+      }
+    },
+    {
+      "workspaceId": "9em0n7bs",
+      "entry": "lib/arm64-v8a/libmsaoaidsec.so",
+      "bytes": 688128,
+      "sha256": "8ec845a07e763640221b183d4a72e534e54c496d4ccad8c085ad598cac59a92e",
+      "ida": 5,
+      "idaSha256": "8ec845a07e763640221b183d4a72e534e54c496d4ccad8c085ad598cac59a92e",
+      "exactMatch": true,
+      "completeRead": true,
+      "reads": 11,
+      "idaInputPath": "f:\\Users\\MissYang\\Downloads\\起点读书_7.9.486_2026\\lib\\arm64-v8a\\libmsaoaidsec.so",
+      "identifiedFunctions": 803,
+      "imports": 113,
+      "idbPatchAudit": {
+        "idbInputSha256": "8ec845a07e763640221b183d4a72e534e54c496d4ccad8c085ad598cac59a92e",
+        "patchedByteCount": 0
+      }
+    }
+  ],
+  "method": "Each full SO entry was read from its immutable MT APK workspace in 65536-byte pages and hashed with SHA-256; compared against hashlib.sha256 of each IDA input file. The JavaScript hash implementation passed the standard abc SHA-256 vector. IDB patch audit recorded independently; byte identity applies to those SOs, not the complete APKs.",
+  "repositoryContext": {
+    "referenceHead": "541ae7112015b6d1eeb397291e9082ceb97216dd",
+    "patchset": "p45",
+    "basis": "working tree including pre-existing uncommitted changes",
+    "selectedSourceHashes": [
+      {
+        "path": "runtime/apkverify.cpp",
+        "sha256": "a8087b0f968768ceb589988919d7adcc43a5eb2557a326a9255cc07a53baf0c2"
+      },
+      {
+        "path": "runtime/apkverify.h",
+        "sha256": "0d0376f2ce37e5b97a6761387b06421bcbbb6bf820b058a56ec5f2dfb2090e92"
+      },
+      {
+        "path": "runtime/ndkp_apkverify.cpp",
+        "sha256": "b41ead0290d83d2c279132e05d2257560823ad681544515e06da7e06168b4d3f"
+      },
+      {
+        "path": "runtime/ndkp_cse_runtime.cpp",
+        "sha256": "00caecc865d8946ef55a95e0b0db2c3fe3fbbda7edab552acace046cd915137e"
+      },
+      {
+        "path": "obfuscation/llvm-21/Transforms/Obfuscation/aVMP/aVMP.cpp",
+        "sha256": "1606184e39c407e333749658feddd78e8306dc96546162fd6fbfa7a4a83d670a"
+      },
+      {
+        "path": "obfuscation/aVMPInterpreter/aVMPInterpreter.cpp",
+        "sha256": "c4d55b0184e0110cfd1891e10192045d6db1aca8d45dd253d02b8ea070504320"
+      },
+      {
+        "path": "config/patchset.env",
+        "sha256": "4e0777e7a04e81f08fd485fea6adc872c0aef68808a677ec40bd751e0ca81a13"
+      }
+    ]
+  },
+  "observationConventions": {
+    "addressBase": "ELF virtual address, imagebase 0",
+    "runtimeExecutionObserved": false,
+    "vendorAttribution": "User-provided leads; not independently established",
+    "evidenceStates": [
+      "static code present",
+      "static configuration selected",
+      "static call/data flow",
+      "device observation (not performed)"
+    ]
+  },
+  "referenceObservations": [
+    {
+      "id": "CAM-START",
+      "libraries": [
+        1,
+        2
+      ],
+      "tools": [
+        "mt-mcp"
+      ],
+      "state": "static_call_chain",
+      "claim": "TodayApplication startup constructs XHeyMediaInitTask; its class initializer calls vmppro.init(150..135). vmppro loads superv then supervbasic. Readable startup DEX coexists with native methods.",
+      "locations": [
+        "TodayApplication.onCreate -> ColdBootManager.f -> CTaskManager.Companion.a -> ot6.b/c -> luk.a -> XHeyMediaInitTask.<clinit>",
+        "shellsuperv.vmppro.<clinit> / init(I)V"
+      ],
+      "limits": [
+        "Task background annotation does not establish background execution of class initialization.",
+        "No app execution or native business-method coverage measured."
+      ],
+      "mtLocators": [
+        "dex_class:Lshellsuperv/vmppro;",
+        "dex_class:Lcom/xhey/xcamera/coldboot/task/XHeyMediaInitTask;"
+      ]
+    },
+    {
+      "id": "CAM-VM",
+      "libraries": [
+        1,
+        2
+      ],
+      "tools": [
+        "ida-1",
+        "ida-2"
+      ],
+      "state": "static_execution_dataflow",
+      "claim": "Method wrappers and a shared cross-DSO context reach a register-style bytecode interpreter with fetch, opcode dispatch, operand-slot selection, arithmetic writeback and PC advance.",
+      "locations": [
+        "IDA1 0xD5B0-0xD60C; 0xD6C4-0xD6F4: context -> shellsuperv/vmppro.vmpctx:J",
+        "IDA2 JNI_OnLoad 0xE8DB0; 0xE8E78; 0xE8F64: shared context protocol",
+        "IDA2 0x7E124-0x7E144: 3525-case JNI registration selector, not VM dispatch",
+        "IDA2 wrapper 0x3E57C -> IDA1 0xA338 / 0x9F80 / 0x30E40",
+        "IDA1 0x30EB0-0x30EE4; 0x47194-0x4720C: instruction fetch/dispatch and XOR/PC loop"
+      ],
+      "mainAgentSpotChecks": [
+        "IDA1 0x30E74-0x30EE8",
+        "IDA1 0x47194-0x4720C"
+      ],
+      "limits": [
+        "3525 registration cases do not measure protected runtime coverage.",
+        "No full ISA reconstruction, adapted recovery benchmark or vendor attribution."
+      ]
+    },
+    {
+      "id": "CAM-DATA",
+      "libraries": [
+        1,
+        2
+      ],
+      "tools": [
+        "ida-1",
+        "ida-2",
+        "mt-mcp"
+      ],
+      "state": "static_partial_call_chain",
+      "claim": "Initialization prepares/transforms method data using context material supplied by the companion library. Java config and receivers for security reporting exist.",
+      "locations": [
+        "IDA1 0xCD0C-0xCD78; 0x8878 -> 0x2AFB8 -> 0x29E80; globals 0xC6DD0/0xC6DC8",
+        "IDA2 0xE8E78: context+0x60 material",
+        "shellsuperv.vmppro.<clinit>: reportclass/reportmethod",
+        "DescrtyUtil.reportSecurityLog -> SensorAnalyzeUtil / conditional ABCUtil setters"
+      ],
+      "limits": [
+        "Transform algorithm/authentication not established.",
+        "Native callback into reportSecurityLog not resolved.",
+        "Freeing input and clearing its pointer do not prove erasure."
+      ],
+      "mtLocators": [
+        "dex_class:Lcom/xhey/xcamera/util/DescrtyUtil;",
+        "dex_class:Lshellsuperv/vmppro;"
+      ]
+    },
+    {
+      "id": "QD-START",
+      "libraries": [
+        3
+      ],
+      "tools": [
+        "mt-mcp"
+      ],
+      "state": "conditional_static_call_chain",
+      "claim": "QDApplication main-process conditional startup creates AsyncInitKnobsTask; its initializer calls StubApp.interface11(26350), triggering jiagu loading. Other classes also call numbered native initialization.",
+      "locations": [
+        "QDApplication.onCreate -> l(builder,true) -> AsyncInitKnobsTask.<clinit>",
+        "CommonApi.<clinit>: interface11(15048)",
+        "AudioCarActivity.<clinit>: interface11(13492)",
+        "StubApp.<clinit> / a(String): ABI-specific loadLibrary, nativeLibraryDir absolute-load fallback"
+      ],
+      "limits": [
+        "Startup conditions not exercised.",
+        "Specific numbered Java bridges were not resolved to individual VM method records.",
+        "StubApp.load interface20 boolean semantics and reachability from actual QDApplication lifecycle not established."
+      ],
+      "mtLocators": [
+        "dex_class:Lcom/qidian/QDReader/start/AsyncInitKnobsTask;",
+        "dex_class:Lcom/qidian/QDReader/component/api/CommonApi;",
+        "dex_class:Lcom/qidian/QDReader/AudioCarActivity;",
+        "dex_class:Lcom/stub/StubApp;"
+      ]
+    },
+    {
+      "id": "QD-IDENTITY",
+      "libraries": [
+        3
+      ],
+      "tools": [
+        "ida-3"
+      ],
+      "state": "static_initialization_dataflow",
+      "claim": "Package and first certificate bytes are digested and used for initialization decryption; algorithm structure was identified as MD5 and SM4-CFB. Current static configuration retains certificate-derived material.",
+      "locations": [
+        "JNI_OnLoad 0x299B88 -> 0x299724 -> 0x29CF34 -> 0x29CBC4",
+        "0x29CD24-0x29CD38: getPackageInfo(package,0x40); signatures[0].toByteArray",
+        "0x299CFC; 0x29ECF0: MD5 structure/constants",
+        "0x299810-0x299830 -> 0x29B72C(mode=3) -> 0x29B298: package digest IV/certificate digest key, first 80 image bytes",
+        "0x29A77C / 0x29A2A4: SM4 structure; 0x2B800C=2; configuration 1 substitutes package digest"
+      ],
+      "mainAgentSpotChecks": [
+        "IDA3 0x299810-0x299834 argument flow"
+      ],
+      "limits": [
+        "No trusted-certificate comparison, APK content verification or identity-failure outcome proven.",
+        "Configuration-specific observation; not an assertion about every build.",
+        "Algorithm identification does not establish cryptographic strength or a client-side secret."
+      ]
+    },
+    {
+      "id": "QD-VM",
+      "libraries": [
+        3
+      ],
+      "tools": [
+        "ida-3"
+      ],
+      "state": "static_execution_dataflow",
+      "claim": "Typed wrappers lead through a byte-stream parser and 24-byte state slots into a core with PC-indexed instruction fetch, dispatch and integer/float result writeback.",
+      "locations": [
+        "0x162A4 -> 0x14668 -> 0x15CA4 -> 0xD6D8",
+        "0x14714-0x14744; 0x14860-0x148A4: parse/state slots",
+        "0xD7B0-0xD7D4; 0x19A14; 0xD8DC-0xD8E4: fetch/dispatch/loop",
+        "0xE588-0xE59C: unsigned comparison; 0xEE98-0xEEA8: floating subtraction",
+        "0x8F84 -> 0x52CC -> 0x4374: interpreter bridge pointer assembly"
+      ],
+      "mainAgentSpotChecks": [
+        "IDA3 0xD7B0-0xD7D4",
+        "IDA3 0xEE98-0xEEA8"
+      ],
+      "limits": [
+        "0x15C58 dispatches argument types, not primary VM opcodes.",
+        "JNI_OoLoad 0x9694 target not resolved after pointer rearrangement.",
+        "No app execution, protection coverage, performance or devirtualization cost measured."
+      ]
+    },
+    {
+      "id": "QD-LOADER",
+      "libraries": [
+        3
+      ],
+      "tools": [
+        "ida-3"
+      ],
+      "state": "static_loader_implementation",
+      "claim": "The library contains ELF dynamic metadata/dependency handling and SysV/GNU-style symbol resolution used in module/bridge assembly.",
+      "locations": [
+        "0x5028 -> 0x3D48: ELF dynamic data/dependencies/relocations",
+        "0x4374: symbol resolution",
+        "0x299A00-0x299A18: pointer-table rearrangement",
+        "0xA1DC-0xA250: JIAGU_APP_NAME configuration"
+      ],
+      "limits": [
+        "Static import names can differ from runtime targets.",
+        "No DEX decryption or integrity check inferred from configuration strings or an inflate label."
+      ]
+    },
+    {
+      "id": "OAID-ROLE",
+      "libraries": [
+        4,
+        5
+      ],
+      "tools": [
+        "mt-mcp"
+      ],
+      "state": "static_sdk_integration",
+      "claim": "Java integration associates these libraries with MSA/MIITMDID OAID certificate authorization and initialization.",
+      "locations": [
+        "CertChecker.<clinit>: loadLibrary(msaoaidauth), native verifyCert(Context,String)",
+        "QDApplication.l -> r -> com.qidian.QDReader.r constructor: loadLibrary(msaoaidsec)",
+        "com.qidian.QDReader.r.b/c: OAID_KEY cache or PEM -> MdidSdkHelper.InitCert -> native com.bun.miitmdid.e.a(Context,String)"
+      ],
+      "limits": [
+        "InitCert -> CertChecker.verifyCert not resolved.",
+        "No trusted APK signature/content verification chain proven.",
+        "Do not attribute SDK protection to the host APK's main shell vendor.",
+        "Same names in both APKs do not imply identical MSA-library bytes."
+      ],
+      "mtLocators": [
+        "dex_class:Lcom/qidian/QDReader/r;",
+        "dex_class:Lcom/bun/miitmdid/core/CertChecker;",
+        "dex_method:Lcom/bun/miitmdid/e;->a(Landroid/content/Context;Ljava/lang/String;)Z"
+      ]
+    },
+    {
+      "id": "OAID-LOADER",
+      "libraries": [
+        4,
+        5
+      ],
+      "tools": [
+        "ida-4",
+        "ida-5"
+      ],
+      "state": "static_loader_implementation",
+      "claim": "Both libraries have a shared custom ELF-loading wrapper, forwarding outer JNI_OnLoad to a resolved inner entry and logging NagaLinker/v8.83.",
+      "locations": [
+        "IDA4 0x13EE8 -> 0x13238 -> 0x136A4 -> 0x83D4; handle 0x421B8; JNI_OnLoad 0x13588 -> indirect call 0x13674",
+        "IDA5 0x14400 -> 0x13728 -> 0x13B68 -> 0x8784; handle 0x49248; JNI_OnLoad 0x13A4C -> indirect call 0x13B38",
+        "IDA4 0xA98C ELF checks; 0xB2F8 relocation/permissions; logging 0x135F0; IDA5 logging 0x13AB4",
+        "Payload metadata: IDA4 offset 0x55000 length 4989; IDA5 offset 0x5E000 length 235131"
+      ],
+      "limits": [
+        "Self-reported wrapper name/version does not prove vendor identity.",
+        "Payloads not recovered; encryption algorithm and inner VM presence unknown."
+      ]
+    },
+    {
+      "id": "OAID-CHECKS",
+      "libraries": [
+        4,
+        5
+      ],
+      "tools": [
+        "ida-4",
+        "ida-5"
+      ],
+      "state": "static_checks_with_configuration",
+      "claim": "IDA5 contains periodic instrumentation/debug checks with termination paths. Both libraries contain CRC32 logic whose inspected enabling fields are zero.",
+      "locations": [
+        "IDA5 0x1CEF8 -> 0x1C544 -> 0x1BFAC / 0x1C158 / 0x1C26C: periodic checks",
+        "IDA5 _exit call sites 0x1C150 / 0x1C264 / 0x1C53C",
+        "IDA5 0x1B8D4: debug polling; 0x48814=249 selects polling, separate ptrace branch 0x1B380",
+        "IDA4 CRC32 0x1593C; IDA5 0x16720; gates 0x4183C/0x41838 and 0x4883C/0x48838 all zero"
+      ],
+      "mainAgentSpotChecks": [
+        "IDA5 0x1C14C-0x1C150",
+        "IDA5 0x1C260-0x1C264"
+      ],
+      "limits": [
+        "Code presence/static configuration are not observed device execution.",
+        "Do not claim CRC enabled, ptrace branch active, APK authentication or XP compatibility from this evidence."
+      ]
+    }
+  ]
+}

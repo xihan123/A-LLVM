@@ -2,6 +2,8 @@
 #include <dlfcn.h>
 #include <chrono>
 #include <cstring>
+#include <atomic>
+#include <thread>
 int main(int argc, char** argv) {
   if (argc != 2) return 2;
   const auto before = std::chrono::steady_clock::now();
@@ -22,7 +24,24 @@ int main(int argc, char** argv) {
   if (!result) result = run();
   const auto second = std::chrono::steady_clock::now();
   auto lazy = reinterpret_cast<const char* (*)()>(dlsym(library, "get_lazy_secret"));
-  if (!lazy) return 6;
+  auto concurrent = reinterpret_cast<const char* (*)()>(dlsym(library, "get_concurrent_secret"));
+  if (!lazy || !concurrent) return 6;
+  std::atomic<unsigned> ready{0}, failures{0};
+  std::atomic<bool> start{false};
+  const char* pointers[8]{};
+  std::thread workers[8];
+  for (unsigned i = 0; i < 8; ++i) workers[i] = std::thread([&, i] {
+    ++ready;
+    while (!start.load()) std::this_thread::yield();
+    pointers[i] = concurrent();
+    for (unsigned repeat = 0; repeat < 64; ++repeat)
+      if (concurrent() != pointers[i] || std::strcmp(pointers[i], "NDKP_CONCURRENT_SECRET_8842")) ++failures;
+  });
+  while (ready.load() != 8) std::this_thread::yield();
+  start = true;
+  for (auto& worker : workers) worker.join();
+  for (const char* pointer : pointers) if (pointer != pointers[0]) ++failures;
+  if (failures) return 9;
   const auto lazyBefore = std::chrono::steady_clock::now();
   const char* volatile sink = lazy();
   const auto lazyFirst = std::chrono::steady_clock::now();

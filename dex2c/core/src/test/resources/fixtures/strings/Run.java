@@ -17,6 +17,9 @@ public class Run {
     interface Default {
         default String text() { return "interface-marker-c2"; }
     }
+    static String[] boundary() {
+        return new String[]{"", "\0\0", "MUTF8-ASCII-\0\u07ff\u0800\uD83D\uDE03\uD800X\uDC01Z", "中文字符串"};
+    }
     private static void require(boolean condition) { if (!condition) throw new AssertionError(); }
     public static void main(String[] args) throws Exception {
         // The two entry orders exercise JNI_OnLoad without initializing business classes there.
@@ -28,6 +31,10 @@ public class Run {
         require("".length() == 0);
         String units = "A\0\uD83D\uDE03\uD800X\uDC01Z";
         require(units.equals(new String(new char[]{65,0,0xd83d,0xde03,0xd800,88,0xdc01,90})));
+        String[] boundary=boundary();
+        require(boundary[0].isEmpty() && boundary[1].equals(new String(new char[]{0,0})));
+        require(boundary[2].equals(new String(new char[]{'M','U','T','F','8','-','A','S','C','I','I','-',0,0x7ff,0x800,0xd83d,0xde03,0xd800,'X',0xdc01,'Z'})));
+        require(boundary[3].equals(new String(new char[]{0x4e2d,0x6587,0x5b57,0x7b26,0x4e32})));
         require(new Init().value.length() == 21 && Init.field.length() == 21);
         require(new Default() {}.text().length() == 19);
         Callable<String> lambda = () -> "lambda-marker-d3";

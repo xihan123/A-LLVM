@@ -28,24 +28,37 @@ int main() {
     vmp::derive(header, code, inputs, protectedKey);
     if (!equal(key, protectedKey, 32)) return 2;
   }
-  uint8_t native[64], vm[64], nonce[12] = {}, associated[40] = {};
+  uint8_t native[64], vm[64], nonce[12] = {}, associated[65] = {};
   for (size_t n : {size_t(0), size_t(1), size_t(15), size_t(16), size_t(17), size_t(63), size_t(64), size_t(65), size_t(1024)}) {
     std::vector<uint8_t> a(n, 0x5a), b = a;
     hmac(key, 32, a.data(), a.size(), native); vmp::hmac(key, 32, b.data(), b.size(), vm);
     if (!equal(native, vm, 32)) { std::puts("hmac mismatch"); return 3; }
-    uint8_t tag[16]; seal(key, nonce, associated, 40, a.data(), a.size(), tag); b = a;
-    if (!open(key, nonce, associated, 40, a.data(), a.size(), tag) ||
-        !vmp::open(key, nonce, associated, 40, b.data(), b.size(), tag) || a != b) {
-      std::puts("open mismatch"); return 6;
-    }
-    // Each trial must authenticate the original ciphertext with just one bad tag byte.
-    seal(key, nonce, associated, 40, b.data(), b.size(), tag);
-    const auto ciphertext = b;
-    for (unsigned byte = 0; byte < sizeof tag; ++byte) {
-      tag[byte] ^= 1;
-      b = ciphertext;
-      if (vmp::open(key, nonce, associated, 40, b.data(), b.size(), tag) || b != ciphertext) return 7;
-      tag[byte] ^= 1;
+  }
+  for (size_t an : {size_t(0), size_t(1), size_t(15), size_t(16), size_t(17), size_t(31), size_t(32), size_t(63), size_t(64), size_t(65)}) {
+    for (size_t n : {size_t(0), size_t(1), size_t(15), size_t(16), size_t(17), size_t(31), size_t(32), size_t(63), size_t(64), size_t(65), size_t(1024), size_t(65535), size_t(65536), size_t(65537)}) {
+      std::vector<uint8_t> data(n, 0x39);
+      const uint8_t* aad = an ? associated : nullptr;
+      uint8_t* bytes = n ? data.data() : nullptr;
+      uint8_t tag[16]; seal(key, nonce, aad, an, bytes, n, tag);
+      const auto ciphertext = data;
+      const unsigned checks = an == 32 && n == 65 ? sizeof tag : 1;
+      for (unsigned i = 0; i < checks; ++i) {
+        const unsigned byte = checks == 1 ? unsigned((an + n) % sizeof tag) : i;
+        tag[byte] ^= 1;
+        if (vmp::open(key, nonce, aad, an, bytes, n, tag) || data != ciphertext) return 8;
+        tag[byte] ^= 1;
+      }
+      if (an) {
+        associated[an - 1] ^= 1;
+        if (vmp::open(key, nonce, aad, an, bytes, n, tag) || data != ciphertext) return 9;
+        associated[an - 1] ^= 1;
+      }
+      if (n) {
+        data[n - 1] ^= 1; const auto changed = data;
+        if (vmp::open(key, nonce, aad, an, bytes, n, tag) || data != changed) return 10;
+        data[n - 1] ^= 1;
+      }
+      if (!vmp::open(key, nonce, aad, an, bytes, n, tag) || data != std::vector<uint8_t>(n, 0x39)) return 11;
     }
   }
   std::puts("CSE native/VMP differential passed");

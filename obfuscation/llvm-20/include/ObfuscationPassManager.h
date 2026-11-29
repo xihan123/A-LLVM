@@ -49,6 +49,7 @@ bool isVMProtectEnabled();
 //       bind 蕴含 perkey，期望包名由 -irobf-cse-bind-package 提供。
 bool isCsePerKeyEnabled();
 bool isCseHardenedEnabled();
+bool isCsePhiEdgesEnabled();
 bool isCseBindEnabled();
 std::string getCseBindPackage();
 

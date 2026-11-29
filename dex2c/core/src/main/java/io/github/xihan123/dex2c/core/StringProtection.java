@@ -111,16 +111,33 @@ final class StringProtection {
 
     String source() {
         if (strings.isEmpty()) return "";
-        StringBuilder out = new StringBuilder("\nextern \"C\" jobject "+symbol+"(JNIEnv* env,jclass,jint index) {\n switch(index) {\n");
+        StringBuilder out = new StringBuilder("\nextern \"C\" jobject "+symbol+"(JNIEnv* env,jclass,jint index) {\n const void* text; jsize length;\n switch(index) {\n");
+        boolean utf8=false,utf16=false;
         for (var entry : strings.entrySet()) {
             String value = entry.getKey();
-            // A nonzero sentinel also gives empty/all-NUL strings a CSE-eligible constant array.
             String record="ndkp_string_"+entry.getValue();
-            out.append("case ").append(entry.getValue()).append(": { static const jchar ").append(record).append("[]={");
-            for (int i=0;i<value.length();i++) out.append((int)value.charAt(i)).append(',');
-            out.append("1}; return env->NewString(").append(record).append(',').append(value.length()).append("); }\n");
+            long bytes=1;
+            for (int i=0;i<value.length();i++) {
+                char c=value.charAt(i);
+                bytes+=c>=1 && c<128 ? 1 : c<2048 ? 2 : 3;
+            }
+            out.append("case ").append(entry.getValue()).append(": { static const ");
+            if (!value.isEmpty() && bytes<2L*(value.length()+1L)) {
+                utf8=true;
+                out.append("char ").append(record).append("[]=").append(quote(value))
+                    .append("; text=").append(record).append("; goto utf8; }\n");
+            } else {
+                utf16=true;
+                // A nonzero sentinel keeps empty/all-NUL UTF-16 arrays eligible for CSE.
+                out.append("jchar ").append(record).append("[]={");
+                for (int i=0;i<value.length();i++) out.append((int)value.charAt(i)).append(',');
+                out.append("1}; text=").append(record).append("; length=").append(value.length()).append("; goto utf16; }\n");
+            }
         }
-        return out.append("default: { jclass e=env->FindClass(\"java/lang/IndexOutOfBoundsException\"); if(e){env->ThrowNew(e,\"Invalid string index\");env->DeleteLocalRef(e);} return nullptr; }\n}}\n").toString();
+        out.append("default: { jclass e=env->FindClass(\"java/lang/IndexOutOfBoundsException\"); if(e){env->ThrowNew(e,\"Invalid string index\");env->DeleteLocalRef(e);} return nullptr; }\n}\n");
+        if (utf8) out.append("utf8: return env->NewStringUTF(static_cast<const char*>(text));\n");
+        if (utf16) out.append("utf16: return env->NewString(static_cast<const jchar*>(text),length);\n");
+        return out.append("}\n").toString();
     }
 
     String registration() {

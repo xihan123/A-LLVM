@@ -1,8 +1,122 @@
 # dex2c 实施与验收记录
 
+当前仓库变更统一为 [p32 未发布候选](../docs/P32_CANDIDATE.md)。下文 p32–p46 分批记录属于历史实验快照，p33–p46 仅为旧批次标识，不是 release；各节“当前/本轮”和验证结论限于原日期与冻结输入，不代表整包当前验收。证据路径、哈希和测量值保留原名。
+
 日期：2026-10-19。p12 编译器已本地构建，NDK 整包尚未发布。
 
 2026-10-20：0.1.5 继承选择候选仅发布到本机 staging。core 17 项测试中 16 项执行通过，1 项 NDK 编译测试未执行；已设置 hostCompiler，包含混合 native/VMP 源码的 CheckJNI 差分。消费样例的实际编译和 Release 构建成功，但 APK 增长约 50%–70%，且公开证书仍足以恢复 CSE 记录，安全与体积验收未通过。LLVM overlay/运行时未修改，未产生新 patchset。
+
+## p36 / 0.1.15-dev JNI 字符串容量与 scoped 明文副本裁剪（2026-11-25，本机未发布）
+
+字符串插件逐条比较含终止符的 JNI MUTF8 与含 sentinel 的 UTF16，只选择较小者；空串
+保留原 sentinel，IR 校验继续绑定每条 i8/i16 buffer 的认证调用、状态、序号和 QSEG
+descriptor/encoding/容量。ASCII、嵌入 NUL、代理对与孤立代理通过同一边界夹具的
+CheckJNI 差分，7 项目标测试全部执行通过。
+
+三个 QD 同输入、同编译器/证书、其他 13 份生成文件逐字节一致的 native 对象合计
+5,007,352 → 4,734,200 bytes（−273,152）；CSE section 和解码 buffer 容量各减少
+124,544 bytes。buffer 位于 `.s1` PROGBITS；这些对象的真实 NOBITS/BSS 合计仍为
+252 bytes，不能推导 PSS 或业务 APK 体积。
+
+scoped CSE 将容量完整的私有映射作为解密 scratch，认证和 metadata 检查后将 payload
+向前移动 16 bytes，擦除尾部，再设为只读并发布。普通解码保留原 range-vector 构造；
+每个 scoped lease 移除一次 capacity-byte heap 明文分配，认证内部仍复制密文。
+沿用实际 scoped common flags 的独立 native-only 体积对照为 object +40 / text +72 bytes；
+生产夹具仍保留两个密码 VMP 入口。实际 Android 4 KiB 页下映射页数不增加。
+真实密码运行时的 scoped O0/O2、递归/线程/反向释放、签名容器的生产包名/证书绑定和
+负例共 22 项通过；该 scoped 夹具 `apkVerifyMacro=false`、`nativeBinding=none`，
+不等同于完整 APK 内容验签。length=0、最大 payload 和跨页擦尾属于源码推理与页数枚举，
+本轮未声称设备覆盖这些边界。
+
+同一新增边界输入的普通 CSE 和 QSEG 夹具开启完整 APK 验签，固定除 `native.o` 与
+`ndkp_cse_runtime.o` 之外的对象（普通 30/28，QSEG 32/30）。普通 SO
+1,242,648 → 1,209,392 bytes；QSEG SO 1,097,288 → 1,088,056 bytes，container
+79,104 → 78,901 bytes。QSEG 四个压缩字符串池的 plain/stored 为
+23,743/3,296 → 14,756/3,093 bytes，不能将 raw pool 减少量当成压缩 APK 减少量。
+最终签名 fixture APK 普通 3,871,136 → 3,838,368 bytes（−32,768），QSEG
+3,805,673 → 3,797,481 bytes（−8,192），两版本 APK 内 DEX 逐字节一致。
+四份最终 ART/CheckJNI 报告均通过，每份 4 行 Java/Kotlin 正例；普通每份 7 个负例、
+QSEG 每份 15 个负例均符合原有退出门槛并且无业务 stdout。普通两个 VM 负例以 137
+退出，其余普通及全部 QSEG 负例以 127 退出。完整证据见
+[字符串验证记录](STRINGS_VALIDATION.md)。
+没有测量加速、业务启动、heap/PSS 或完整业务保护预算，未提交、推送或发布。
+
+## p35 / 0.1.15-dev QSEG 未压缩块临时副本裁剪（2026-11-25，本机未发布）
+
+未压缩块在尚未发布的 RW 输出映射中认证后解密，全部 chunk 成功后才改为只读并发布。
+压缩块、AEAD、逐块派生、checkpoint 和普通/敏感资源生命周期保持原样；认证内部仍有
+复制，不缓存派生密钥。24 个原始 VM 资源共 73,984 bytes，各首次解码一次时移除 24 次
+临时分配及对应初始化、明文复制和临时擦除，压缩字符串池不受影响。
+设备对照保持 32 个链接对象中的 31 个逐字节不变，只重编译 `qseg-runtime.o`，再按相同
+选项重链接、封装和 strip。现有 O0/O2 生命周期设备测试通过；该夹具使用替代认证函数。
+最终签名 APK 的 Java/Kotlin 差分及 15 个认证负例通过，raw VM 负例在 Kotlin VMP 入口
+触达未压缩块，以 127 退出且无业务输出。20 轮新进程交错测量中，24 个资源冷 acquire
+合计 P50 为 1.864 → 1.759 ms（约−5.6%），P95 为 2.265 → 2.263 ms；热 acquire
+P50 为 107.568 → 108.762 ns，未改善。这不足以宣称稳定加速或业务启动收益。
+该探针在存活 lease 下于计时外校验完整内容，排除加载/验签/索引初始化，不执行业务 VM，
+也不测量 APK/Activity 启动、heap/PSS 或完整应用性能预算。
+实现、测量方法与证据见 [字符串验证记录](STRINGS_VALIDATION.md)。没有提交、推送或发布。
+
+## p34 / 0.1.15-dev 完整 APK 验签 SHA2 分派（2026-11-25，本机未发布）
+
+Android arm64 的完整 APK 验签启用 vendor 已有的 HWCAP SHA2 分派，保留标量回退，
+不使用 `CRYPTO_ONLY` 或全局 `-march`，不修改 vendor 源码、QSEG 认证或资源生命周期。
+完整验签、证书绑定和每次 verified API 的文件身份复验保留，配置包含在构建缓存 fingerprint。
+同一 14 份生成文件与证书、QSEG + 完整验签、20 轮新 ART 进程交错测量：首读 P50
+33.454 → 18.933 ms，P95 34.623 → 19.273 ms；热读和 Java heap 数值接近。
+这是单设备上一对独立混淆重建的固定产物，不是业务 APK 启动测量，本轮未正式 enforce
+历史预算。两份最终签名 APK 的 Java/Kotlin 差分与各 14 个 QSEG 负例通过；主机签名矩阵
+6 个方法/33 个用例、vendor 哈希校验通过；设备正常分派与强制标量回退也分别通过
+6 个方法/33 个用例，零跳过。完整数据及回退验证见
+[字符串验证记录](STRINGS_VALIDATION.md)。没有提交、推送或发布，未覆盖已安装 p31。
+
+## p33 / 0.1.15-dev 首读注册消冗余（2026-11-25，本机未发布）
+
+CSE 注册复用同次复验得到的映像结果，保留首次输入前后两次测量、每模块认证、RX 归属检查
+和显式 checkpoint 的 fresh 复验；每模块首次加载测量由四次减为两次。
+同一 287 字符串夹具、20 轮新 ART 进程交错测量：首读 P50 59.482 → 51.071 ms（−14.1%），
+P95 107.703 → 92.295 ms（−14.3%）。单设备观测不构成商用保证，历史首读、冷读和热读 P95
+预算仍未通过，测试 APK 大小不变。核心字符串 6 项、映像设备专项 21 项、scoped 设备 15 项
+及已签名候选 APK 差分/6 个认证负例通过；细节见 [字符串验证记录](STRINGS_VALIDATION.md)。
+没有覆盖已安装 p31 或修改 QDReaderHook 源码/产物，没有提交、推送或发布。
+
+## p32 / 0.1.15-dev 字符串解码 helper 裁剪（2026-11-25，本机未发布）
+
+hardened CSE 改为每编译单元一个共享 helper，独立记录的缓冲区、状态、调用位置及认证拒绝路径保留。
+同一 QD app 重建 native 输入的 3286 个 helper 合并为一个，IR 减少 23.1%，native.o 减少 36.2%；
+独立字符串夹具最终 SO 减少 17.1%。未重建 QDReaderHook 业务 APK，不能把对象体积变化当成业务包体结果。
+核心全量 48 项通过，后续 ref 边界校验的定向字符串 6 项也通过，均零跳过。
+20 轮 ART 基准 P50 小幅下降、P95 小幅升高；p31/p32 都超过历史首读、全量冷读和热读预算，
+本轮不宣称稳定加速或预算通过。测试证据、分段负例修正及验收边界见
+[字符串验证记录](STRINGS_VALIDATION.md)。已安装 p31 未被覆盖，没有提交、推送或发布。
+
+## 0.1.15-dev 类型表与注册开销（2026-11-25，本机未发布）
+
+类型表移除声明类自身及明确稳定的 `java.lang` 基础类型，空表不再生成 resolver。
+其他类型保留 owner 内的 Class 字面量；没有合并跨 ClassLoader 类型表。
+注册缓存区分注册中与已完成状态，热检查及类型/描述符缓存读取不再获取全运行时锁。
+每方法 native bridge 和接口 bridge class 保留，按首次保护调用加载/注册，没有新增 owner 方法或字段。
+
+以 HEAD `541ae711` 和当前 Transformer 处理同一份受控重建输入：从三个模块现有转换 JAR
+保留依赖 classes，以模块/share 原始 Kotlin、javac classes 替换应用 classes，移除生成的运行时。
+保护方法、模式、symbol、重检查标志及字符串数量逐条匹配当前构建和两次转换。
+这是生成产物比较，未重建 QDReaderHook APK，未改动其已有产物。
+
+| 模块 | 保护方法/bridge（不变） | 总方法数 | resolver / 类型项 | classes.jar bytes | 未压缩 class bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| app | 336 | 185048 → 185045 | 23 / 717 → 20 / 587 | 49567824 → 49565803 | 112806589 → 112802543 |
+| fanqie | 61 | 161739 → 161737 | 11 / 252 → 9 / 197 | 44557339 → 44556438 | 102089708 → 102087966 |
+| qqreader | 93 | 161703 → 161701 | 12 / 346 → 10 / 272 | 44530723 → 44529468 | 102038680 → 102036266 |
+
+类数分别保持 23342、21007、20990；native 总方法数分别保持 474、199、233。
+四份生成 C++ 合计分别减少 1078、701、862 bytes。三个模块都删除 `BaseXposedModule`
+和共享 `BaseHook` 的 resolver，app 另删除 `MainHook$RewardVideoCallbacks$State` 的 resolver。
+输入 SHA-256 与完整计数见 `work/dex2c-trim/metrics.json`；没有进行吞吐或延迟基准，不能据此给出加速百分比。
+
+核心 48 项：46 执行通过、2 项 NDK 编译测试跳过；包含 host Clang CheckJNI 差分、并发首次调用、
+静态/实例同步、无 resolver 类、私有类型及 desugar 类型字面量保留、注册失败重试、注册完成发布和无锁热检查。
+插件 `validatePlugins` 通过。core-hardening 的 R8 Release 和最终 APK 验证通过，在线 ARM64/LSPosed
+主进程与 worker 各 39 项通过；日志在 `work/dex2c-trim/sample/`。未验收生产 APK 或其他设备/ABI。
 
 ## p16 / 0.1.9（2026-10-21，本机候选）
 

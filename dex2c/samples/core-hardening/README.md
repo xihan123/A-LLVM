@@ -1,5 +1,7 @@
 # Core hardening sample
 
+Current repository changes form one unreleased [p32 candidate](../../../docs/P32_CANDIDATE.md). References to p33–p46 in experiment records are historical batch IDs, not releases; frozen artifact names, paths, hashes and measurements retain their original labels. Historical device results apply to their recorded inputs and do not establish acceptance of the complete current candidate.
+
 This sample packages a LibXposed 102 module and a separate host app. The module hooks the host's arithmetic probes and delegates them to protected code. Its declared scope is only `io.github.xihan123.corehardening.sample.host`; the native module build currently targets `arm64-v8a`.
 
 ## Build
@@ -27,8 +29,18 @@ Build both APKs with the same certificate:
     -Pdex2c.clang=F:/Project/android/LLVM-Patch/build/bin/clang.exe `
     -Pdex2c.certificate=F:/Project/android/LLVM-Patch/work/core-hardening-sample/debug-certificate.der `
     -Pdex2c.pythonExecutable=F:/Python/Python314/python.exe `
+    -Pdex2c.verifyApkSignature=true `
+    -PcoreHardening.apkIntegrityRecheck=true `
     --console=plain
 ```
+
+`dex2c.verifyApkSignature` enables runtime v2/v3 APK verification for the protected module DSO.
+`coreHardening.apkIntegrityRecheck` enables one low-frequency explicit checkpoint in
+`Entry.onPackageReady`; it is separate from the arithmetic methods and is not called for each probe.
+Both properties default to `false`; enabling the checkpoint requires
+`-Pdex2c.verifyApkSignature=true`, and Gradle rejects a checkpoint-only configuration.
+The checkpoint log is `apk-integrity-checkpoint result=45 pid=<pid> package=...`. Confirm one such
+line for both `main` and `:worker` PIDs alongside the existing 39-case `PASS` rows.
 
 The APKs are written to:
 

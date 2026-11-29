@@ -84,6 +84,9 @@ EnableStrPerKey("irobf-cse-perkey", cl::init(false), cl::NotHidden,
                 cl::desc("Harden -irobf-cse: derive per-string keys from a hidden "
                          "split pepper via ChaCha8 (no key stored inline)."),
                 cl::ZeroOrMore);
+static cl::opt<bool> EnableCsePhiEdges(
+    "irobf-cse-phi-edges", cl::init(false), cl::NotHidden,
+    cl::desc("Decode direct protected-global PHI inputs on their selected ordinary CFG edges."));
 static cl::opt<bool> EnableStrHardened(
     "irobf-cse-hardened", cl::init(false), cl::NotHidden,
     cl::desc("Opt-in arm64 Android CSE AEAD and post-link code binding."));
@@ -253,6 +256,7 @@ bool llvm::isVMProtectEnabled() { return EnableVMProtect; }
 // bind 蕴含 perkey：开启包名绑定即启用 ChaCha8 派生密钥路径。
 bool llvm::isCsePerKeyEnabled() { return EnableStrPerKey || EnableStrBind || EnableStrHardened; }
 bool llvm::isCseHardenedEnabled() { return EnableStrHardened; }
+bool llvm::isCsePhiEdgesEnabled() { return EnableCsePhiEdges; }
 bool llvm::isCseBindEnabled() { return EnableStrBind; }
 std::string llvm::getCseBindPackage() { return StrBindPackage; }
 

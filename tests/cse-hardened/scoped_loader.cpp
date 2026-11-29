@@ -7,8 +7,10 @@
 int main(int argc, char** argv) {
   if (argc != 3) return 2;
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  std::puts("scoped-load=begin");
   void* library = dlopen(argv[1], RTLD_NOW);
   if (!library) { std::puts(dlerror()); return 3; }
+  std::puts("scoped-load=ready");
   if (!std::strcmp(argv[2], "attack")) {
     auto call = reinterpret_cast<int (*)(int)>(dlsym(library, "scoped_multi"));
     if (!call) return 4;

@@ -363,6 +363,10 @@ jobs:
       if: ${{ inputs.mode == 'build' }}
       run: python scripts/build_snapshot.py run --phase test-vmp-call-frames -- python tests/vmp/call_frames.py --ndk "$NDK_DIR"
 
+    - name: VMP eligibility 失败关闭回归（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: python scripts/build_snapshot.py run --phase test-vmp-eligibility -- python tests/vmp/eligibility.py --ndk "$NDK_DIR" --work-dir work/vmp-eligibility
+
     - name: LLVM 21 VMP strict 与数值转换
       if: ${{ inputs.mode == 'build' && steps.loc.outputs.llvm_major == '21' }}
       run: |

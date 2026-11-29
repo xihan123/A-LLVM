@@ -2,6 +2,14 @@
 
 `-mllvm -irobf-cse -mllvm -irobf-cse-hardened` 显式启用字符串强化。LLVM 20/21 均支持，其他目标报错。它使用标准 ChaCha20-Poly1305 和 HKDF-SHA-256；旧 CSE/perkey/bind 模式不自动升级。
 
+当前为统一的 [p32 未发布候选](../docs/P32_CANDIDATE.md)。AEAD 的 AAD、密文及长度块分段送入
+同一个 Poly1305 状态，移除 `auth()` 的临时 MAC vector，保持 RFC 8439 填充、原 26-bit limb
+算术及认证成功后解密。HMAC/HKDF 也已使用流式输入；另含敏感 SHA 状态清理、SHA 压缩代码共享、
+有界 RX 摘要和同次 image recheck 度量复用，不缓存跨 checkpoint 的新认证结论。
+三份共享 crypto/SHA 头需同步并重新编译。分配、代码大小和各冻结输入的验证边界见
+[Poly1305 报告](../docs/STREAMING_POLY1305.md)、[HMAC 报告](../docs/STREAMING_HMAC.md) 及候选索引。
+下文 p33–p46 仅为旧实验批次，不是 release；历史测量不代表当前整包验收。
+
 ## 接入
 
 将 `runtime/ndkp_cse_runtime.cpp` 作为 C++17 object 单独编译，关闭混淆、LTO 和异常；与业务 `.so` 链接。保留同目录的 `cse_crypto.h`、`cse_region.h`、`sha256.h`、`apkcert.h`、`apkcert_io.h`。使用 C++ 链接器并链接 libc++ 和 libdl；运行时只提供 hidden helper，不增加公开导出。
@@ -212,7 +220,8 @@ int sensitive_operation(int value) {
 编译器在入口核对本模块描述表的五个字段，传递局部快照。复验重新读取本 SO 的
 全部可执行 `PT_LOAD` 字节及实时页权限，比较封装摘要和缓存摘要，并解密认证本模块
 最后一条诱饵记录，以验证缓存的包名/证书输入、seed 与记录元数据。临时输出随即清零。
-首次调用检查点可以完成模块初始化；之后不重读 APK 或包名，不修改 once 缓存。
+首次调用检查点可以完成模块初始化；未开启 `NDKP_APK_VERIFY` 时，之后不重读 APK 或包名。
+p37 开启该开关时每次显式检查点还完整复查 APK 集合，见下文；业务 once 缓存不因复查重置。
 支持与 VMP、自校验、LTO 组合。间接调用混淆保留指向生成的 `noobf` 检查入口的直接调用，
 避免将其改成可写表中的函数指针。
 
@@ -256,8 +265,8 @@ guard 放入 103 构造器。guard 只把自身直接代码地址传给 hidden `
 认证上下文、anchor 属于另一 SO、描述符身份失配或认证失败均执行 `exit_group(127)`。
 registry 只在锁内复制登记上下文，描述符、module、APK 校验均在锁外执行，避免和 Android
 loader 构造器回调的锁顺序冲突；同线程重入仍拒绝。
-开启完整 APK 验签时还调用原 `ndkp_verified_apk` 复查保留的 APK、解压 SO 与目录 fd/stat
-快照，不重做完整 APK 内容扫描；原有有池 module recheck 的暖态输入行为保持原合同。
+p31 的完整 APK 路径只通过 `ndkp_verified_apk` 复查保留 fd/stat 快照；p37 的 module/image
+显式检查点已升级为 `ndkp_recheck_apk`，每次重新认证全部已绑定 APK 并核对当前来源路径。
 
 runtime 必须作为 OBJECT/static object 链入每个受保护 SO，hidden 入口和匿名命名空间状态
 在该 SO 内绑定；本仓库 CMake 接入和 dex2c 的 `ndkp_cse_runtime.o` 链接均采用此模型。
@@ -300,6 +309,20 @@ checkpoint 线程与另一个 SO 构造器回调的并发加载均按实际退�
 API 26/29、物理 16 KiB 页面及性能仍未做本批验证。
 
 ## 验证与边界
+
+p37 在 `NDKP_APK_VERIFY` 开启时，将 module/image 的显式复查接入
+`ndkp_recheck_apk()`，重新验证保留的全部 APK 内容与来源路径。image 循环使用私有模块检查，
+循环结束扫描 APK 集合一次；102 模块注册不增加扫描。普通 decode 保留原缓存行为。
+零 pool 的 103 构造函数共用 image guard，每个此类 TU 额外扫描一次完整 APK 集合。
+复查同步持 APK 状态锁，成本随 APK 大小、RX 大小和模块数增长，不保证启动开销很低。
+流程、固定安装快照与
+候选验证范围见 [APK 复查说明](APK_VERIFY.md#p37-显式完整复查) 和
+[p37 记录](../docs/BSS_APK_INTEGRITY.md)。
+
+p37 还取消生成的零初始化解码缓冲及 once 状态的显式 `.AProtect.data`（去指纹后为 `.s1`）
+section，使它们由 ELF codegen 放入真正 `SHT_NOBITS`。只修改这些零对象，保留 mutable/private、
+独立地址、对齐及 once 语义；其他非零 `.s1` 数据保持原行为。文件中的零字节成本可以减少，
+解码容量、明文生命周期及进程 PSS 不由此自动下降。固定 IR 对象测量与最终 ELF 证据见 p37 记录。
 
 ```bash
 python tests/cse-hardened/test_seal_cse.py

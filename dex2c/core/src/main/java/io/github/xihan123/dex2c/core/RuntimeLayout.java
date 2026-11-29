@@ -10,6 +10,17 @@ import java.util.*;
 final class RuntimeLayout {
     static final String TEMPLATE="io/github/xihan123/dex2c/runtime/Dex2cRuntime";
     static final String ENSURE_DESC="(Ljava/lang/Class;Ljava/lang/String;Ljava/lang/String;)V";
+    // These Android bootstrap types are not rewritten by core-library desugaring.
+    static final Set<String> BOOTSTRAP_TYPES=Set.of(
+            "java/lang/Object","java/lang/String","java/lang/Class","java/lang/CharSequence",
+            "java/lang/StringBuilder","java/lang/StringBuffer","java/lang/Number",
+            "java/lang/Boolean","java/lang/Byte","java/lang/Short","java/lang/Character",
+            "java/lang/Integer","java/lang/Long","java/lang/Float","java/lang/Double","java/lang/Void",
+            "java/lang/Throwable","java/lang/Exception","java/lang/RuntimeException","java/lang/Error",
+            "java/lang/LinkageError","java/lang/NullPointerException","java/lang/IllegalArgumentException",
+            "java/lang/IllegalStateException","java/lang/ArithmeticException","java/lang/IndexOutOfBoundsException",
+            "java/lang/ArrayIndexOutOfBoundsException","java/lang/ArrayStoreException","java/lang/ClassCastException",
+            "java/lang/UnsupportedOperationException","java/lang/OutOfMemoryError","java/lang/StackOverflowError");
     final String owner;
     private final String library;
 
@@ -45,6 +56,7 @@ final class RuntimeLayout {
     }
 
     String typeIndexSource(Map<String,Integer> types) {
+        if(types.isEmpty())return "\njint d2c_type_index(JNIEnv*,jclass,jstring) { return -1; }\n";
         // One encrypted blob avoids a decoder and relocation for every type name.
         return "\njint d2c_type_index(JNIEnv* env,jclass,jstring name) {\n"
                 +"if(!name)return -1;const char* text=env->GetStringUTFChars(name,nullptr);if(!text)return -1;\n"
