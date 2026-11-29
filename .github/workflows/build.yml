@@ -343,6 +343,10 @@ jobs:
       if: ${{ inputs.mode == 'build' }}
       run: python scripts/build_snapshot.py run --phase test-self-check -- "$BASH" tests/anti-tamper/run.sh "$NDK_DIR" "$HOST"
 
+    - name: 按需完整性复验编链测试（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: python scripts/build_snapshot.py run --phase test-integrity-recheck -- python tests/cse-hardened/recheck_test.py --ndk "$NDK_DIR" --compile-only
+
     - name: 证书绑定测试（build 模式）
       if: ${{ inputs.mode == 'build' }}
       run: python scripts/build_snapshot.py run --phase test-certificate -- "$BASH" tests/cert-bind/run.sh "$NDK_DIR" "$HOST"
@@ -350,6 +354,40 @@ jobs:
     - name: VMP 并发语义样本编链（build 模式）
       if: ${{ inputs.mode == 'build' }}
       run: python scripts/build_snapshot.py run --phase test-vmp-compile -- "$BASH" tests/vmp/roundtrip.sh "$NDK_DIR" "$HOST"
+
+    - name: VMP 定长内存操作编链（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: python scripts/build_snapshot.py run --phase test-vmp-memory -- python tests/vmp/memory_ops.py --ndk "$NDK_DIR"
+
+    - name: VMP 调用帧与异常样本编链（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: python scripts/build_snapshot.py run --phase test-vmp-call-frames -- python tests/vmp/call_frames.py --ndk "$NDK_DIR"
+
+    - name: VMP eligibility 失败关闭回归（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: python scripts/build_snapshot.py run --phase test-vmp-eligibility -- python tests/vmp/eligibility.py --ndk "$NDK_DIR" --work-dir work/vmp-eligibility
+
+    - name: LLVM 21 VMP strict 与数值转换
+      if: ${{ inputs.mode == 'build' && steps.loc.outputs.llvm_major == '21' }}
+      run: |
+        EXT=""; [ "$HOST" != windows-x86_64 ] || EXT=.exe
+        CLANG="$PWD/build/bin/clang$EXT"
+        python tests/vmp/strict.py --clang "$CLANG" --ndk "$NDK_DIR"
+        python tests/vmp/casts.py --clang "$CLANG" --ndk "$NDK_DIR"
+        python tests/vmp/fusion.py --clang "$CLANG" --ndk "$NDK_DIR"
+
+    - uses: actions/setup-java@v5
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      with:
+        distribution: temurin
+        java-version: "21"
+
+    - name: dex2c 主机语义与 ARM64 VMP 产物
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      run: |
+        bash dex2c/gradlew -p dex2c :core:test :gradle-plugin:validatePlugins --console=plain \
+          "-Pdex2c.hostCompiler=$(cygpath -m "$PWD/build/bin/clang.exe")" \
+          "-Pdex2c.ndk=$(cygpath -m "$NDK_DIR")"
 
     - name: 打包
       run: |

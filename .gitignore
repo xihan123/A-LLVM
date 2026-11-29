@@ -28,5 +28,19 @@ __pycache__/
 *.swp
 .DS_Store
 
+# AI 编码助手本地目录
+/.claude/
+/.agents/
+/.zcode/
+CLAUDE.md
+
 # 本地 discover 干跑输出
 matrix.json
+
+# Gradle dex2c build and local Android configuration
+/dex2c/.gradle/
+/dex2c/**/build/
+/dex2c/**/.gradle/
+/dex2c/**/local.properties
+/dex2c/**/.cxx/
+/dex2c/.kotlin/

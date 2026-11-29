@@ -263,13 +263,18 @@ inline bool parseSignerCertSha256Fd(int fd, uint64_t fileSize, uint8_t out[32]) 
 }
 
 // Check central and local record boundaries without inflating file contents.
+struct ZipLibrary { uint64_t offset, compressed, size; uint16_t method; };
 template <class IO = apkio::Posix>
-inline bool zipHasLibrary(int fd, uint64_t size, const char* entry, bool& found) {
+inline bool zipHasLibrary(int fd, uint64_t size, const char* entry, bool& found,
+                          ZipLibrary* library = nullptr,
+                          uint64_t signedContentEnd = UINT64_MAX,
+                          uint64_t anchorOffset = UINT64_MAX,
+                          const char* prefix = nullptr) {
     ZipDirectory cd{};
     if (!zipDirectory<IO>(fd, size, cd)) return false;
     uint64_t pos = cd.offset;
     const uint64_t end = pos + cd.size;
-    const size_t wanted = std::strlen(entry);
+    const size_t wanted = entry ? std::strlen(entry) : 0;
     found = false;
     for (unsigned i = 0; i < cd.entries; ++i) {
         uint8_t h[46], local[30];
@@ -311,7 +316,13 @@ inline bool zipHasLibrary(int fd, uint64_t size, const char* entry, bool& found)
                 extra += 4 + le16(tag + 2);
             }
         }
-        bool match = nameLen == wanted;
+        bool match = entry && nameLen == wanted;
+        bool prefixMatch = prefix != nullptr;
+        const size_t prefixLen = prefix ? std::strlen(prefix) : 0;
+        char candidate[PATH_MAX];
+        bool saveCandidate = !entry && prefix && nameLen < sizeof candidate;
+        if (!entry && nameLen < prefixLen) prefixMatch = false;
+        if (saveCandidate) candidate[nameLen] = '\0';
         for (size_t n = 0; n < nameLen;) {
             uint8_t a[256], b[256];
             const size_t count = nameLen - n < sizeof a ? nameLen - n : sizeof a;
@@ -319,11 +330,28 @@ inline bool zipHasLibrary(int fd, uint64_t size, const char* entry, bool& found)
                 !readAt<IO>(fd, localPos + sizeof local + n, b, count) ||
                 std::memcmp(a, b, count) != 0) return false;
             if (match && std::memcmp(a, entry + n, count) != 0) match = false;
+            for (size_t k = 0; prefixMatch && k < count && n + k < prefixLen; ++k) {
+                if (a[k] != static_cast<uint8_t>(prefix[n + k])) prefixMatch = false;
+            }
+            if (saveCandidate) std::memcpy(candidate + n, a, count);
             n += count;
         }
+        if (!entry && prefixMatch && saveCandidate) {
+            const char* name = candidate + prefixLen;
+            const size_t nameSize = nameLen - prefixLen;
+            prefixMatch = !std::memchr(candidate, '\0', nameLen) && nameSize > 3 &&
+                std::strstr(name, "/") == nullptr &&
+                name[nameSize - 3] == '.' && name[nameSize - 2] == 's' && name[nameSize - 1] == 'o';
+        } else if (!entry) prefixMatch = false;
+        if (!entry) match = prefixMatch && anchorOffset >= data && anchorOffset - data < le32(h + 24);
         if (match) {
-            if (found || le32(h + 24) == 0) return false;
+            const uint64_t entrySize = le32(h + 24), dataEnd = data + compressed;
+            if (found || entrySize == 0 || (signedContentEnd != UINT64_MAX &&
+                (data > signedContentEnd || dataEnd > signedContentEnd || localPos > signedContentEnd ||
+                 sizeof local + uint64_t(nameLen) + le16(local + 28) > signedContentEnd - localPos))) return false;
+            if (anchorOffset != UINT64_MAX && (method != 0 || compressed != entrySize)) return false;
             found = true;
+            if (library) *library = {data, compressed, entrySize, method};
         }
         pos += recordSize;
     }
@@ -331,10 +359,19 @@ inline bool zipHasLibrary(int fd, uint64_t size, const char* entry, bool& found)
 }
 
 struct Mapping {
-    unsigned long long start, end, inode;
+    unsigned long long start, end, offset, inode;
     unsigned devMajor, devMinor;
+    char perms[5];
     char path[PATH_MAX];
 };
+
+inline bool mappingFileOffset(const Mapping& mapping, uintptr_t address, uint64_t& offset) {
+    if (address < mapping.start || address >= mapping.end) return false;
+    const uint64_t delta = uint64_t(address - mapping.start);
+    if (delta > UINT64_MAX - mapping.offset) return false;
+    offset = mapping.offset + delta;
+    return true;
+}
 
 inline bool mappedIdentity(const Mapping& m, const struct stat& st) {
     return m.inode != 0 && m.inode == static_cast<unsigned long long>(st.st_ino) &&
@@ -355,12 +392,17 @@ inline bool inspectMaps(uintptr_t anchor, Mapping* owner,
         line[len - 1] = '\0';
         Mapping m{};
         unsigned long long offset;
-        char perms[5];
+        char perms[5]{};
         int pathStart = 0;
         if (std::sscanf(line, "%llx-%llx %4s %llx %x:%x %llu %n",
                         &m.start, &m.end, perms, &offset, &m.devMajor, &m.devMinor,
                         &m.inode, &pathStart) != 7 || pathStart == 0 || m.start >= m.end ||
+            std::strlen(perms) != 4 ||
+            (perms[0] != 'r' && perms[0] != '-') || (perms[1] != 'w' && perms[1] != '-') ||
+            (perms[2] != 'x' && perms[2] != '-') || (perms[3] != 'p' && perms[3] != 's') ||
             std::strlen(line + pathStart) >= sizeof m.path) { ok = false; break; }
+        m.offset = offset;
+        std::memcpy(m.perms, perms, sizeof m.perms);
         std::strcpy(m.path, line + pathStart);
         if (owner && anchor >= m.start && anchor < m.end) {
             if (found) { ok = false; break; }

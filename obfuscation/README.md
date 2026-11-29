@@ -76,10 +76,6 @@ Transforms/Obfuscation/
 | `-irobf-cse-hardened` | Android arm64 专用的 CSE v1：ChaCha20-Poly1305、代码哈希及 build_nonce 绑定、加密元数据和诱饵；要求 `-irobf-cse`，必须链接独立运行时并在链接后封装，见 [接入说明](../runtime/CSE_HARDENED.md) |
 | `-irobf-cse-bind` | 字符串加密强化：把运行期包名（`/proc/self/cmdline`，截到首个 `:` 前）哈希折进 pepper，`.so` 仅在目标 App 内解出正确明文（错包名→乱码，非分支）。蕴含 `-irobf-cse-perkey`；也可用 `NDKP_STR_BIND` 注解，标签 `ndkp.str_bind` |
 | `-irobf-cse-bind-package=` | `-irobf-cse-bind` 的期望包名（如 `com.example.app`；若误带 `:proc` 后缀会被自动截断）；bind 开启但缺此项则构建失败（fail-closed） |
-
-> **多进程说明**：解码器把 `/proc/self/cmdline` 截到首个 `:` 前再算哈希，因此**主进程与所有 `android:process=":suffix"` 私有子进程**都能正确解密（私有子进程 cmdline 为 `包名:suffix`，去后缀即包名；合法包名不含 `:`，截断无歧义）。**不支持**全局命名子进程（`android:process="some.other.name"`，无前导 `:`）——其进程名与包名无关，绑定串在该进程内会 fail-closed 解出乱码；请勿在此类进程放置绑定字符串。
->
-> **运行期开销**：包名哈希每进程只算一次（`ready` 缓存），文件 I/O 一次性；每条串受 `dec_status` 幂等守卫，**每进程至多解密一次**（惰性、首次使用时，原子 acquire/release 发布），后续访问保留原子状态检查。解密后的字符串保持静态存储期，不在基本块结束时擦除，以支持保存指针和跨线程读取。派生的 ChaCha 主密钥仅依赖 pepper（+包名），每串重算而**不缓存**——刻意让主密钥不常驻 RW 内存，避免一次内存 dump 离线解出整表。
 | `-irobf-cie` | 整数常量加密 |
 | `-irobf-cfe` | 浮点常量加密 |
 | `-irobf-fla` | 控制流平坦化 |
@@ -87,6 +83,7 @@ Transforms/Obfuscation/
 | `-irobf-icall` | 间接调用 |
 | `-irobf-indgv` | 间接全局变量访问 |
 | `-irobf-vmp` | 函数级虚拟化（VMP） |
+| `-irobf-vmp-memops` | 将选中 VMP 函数内不超过 64 字节的标准定长比较/复制放入 VM；默认关闭，边界见 [回归说明](../tests/vmp/README.md) |
 | `-irobf-vm_functions=` | 指定 VMP 保护的函数，分号分隔（也可用 `NDKP_VMP` 注解，标签 `ndkp.vmp`） |
 | `-irobf-vmp-noinline` | VMP 下强制禁用内联 |
 | `-irobf-idadetect` | 调试器检测注入 |
@@ -96,13 +93,35 @@ Transforms/Obfuscation/
 | `-irobf-bandump` | 反内存转储注入 |
 | `-irobf-hidemaps` | `/proc/self/maps` 隐藏注入 |
 | `-irobf-fakemaps` | 伪造 `/proc` maps 注入 |
+| `-irobf-main-entry-strict` | 当前 TU 请求上述七种 main-only 检测但没有定义 `main` 时编译失败；本开关不启用检测 |
 | `-irobf-selfcheck` | 代码完整性自校验：校验 VMP 字节码 blob，篡改即加载期终止(SIGKILL)（需 `-irobf-vmp`） |
+| `-irobf-selfcheck-entry` | 每次 VM 入口复验当前字节码，并将实测哈希折入密钥（需 `-irobf-selfcheck` 和 `-irobf-vmp`） |
 | `-irobf-cert-bind` | APK 签名证书绑定：把运行期 APK 签名证书 SHA-256 派生的 128-bit 混合值折进 CSE 字符串 pepper 与 VMP 函数密钥；产物仅在被 `-irobf-cert-file` 指定证书签名时才正确运行（错签名/重打包→乱码，非分支、fail-closed）。字符串绑定需配合 `-irobf-cse`、VMP 密钥绑定需配合 `-irobf-vmp`；运行期读证书需 app 侧链接 `runtime/ndkp_apkcert.cpp`（见该目录 README） |
 | `-irobf-cert-file=` | `-irobf-cert-bind` 的期望签名者证书（DER，也接受 PEM）；其 SHA-256 在构建期折入。bind 开启但缺此项/不可读则构建失败（fail-closed） |
 | `-level-*` | 强度，范围 1 到 3 |
 | `-irobf-debug` | 调试模式（默认关）。关闭时（release）额外做落地去指纹，见下 |
 
+> **多进程说明**：解码器把 `/proc/self/cmdline` 截到首个 `:` 前再算哈希，因此**主进程与所有 `android:process=":suffix"` 私有子进程**都能正确解密（私有子进程 cmdline 为 `包名:suffix`，去后缀即包名；合法包名不含 `:`，截断无歧义）。**不支持**全局命名子进程（`android:process="some.other.name"`，无前导 `:`）——其进程名与包名无关，绑定串在该进程内会 fail-closed 解出乱码；请勿在此类进程放置绑定字符串。
+>
+> **运行期开销**：包名哈希每进程只算一次（`ready` 缓存），文件 I/O 一次性；每条串受 `dec_status` 幂等守卫，**每进程至多解密一次**（惰性、首次使用时，原子 acquire/release 发布），后续访问保留原子状态检查。解密后的字符串保持静态存储期，不在基本块结束时擦除，以支持保存指针和跨线程读取。派生的 ChaCha 主密钥仅依赖 pepper（+包名），每串重算而**不缓存**——刻意让主密钥不常驻 RW 内存，避免一次内存 dump 离线解出整表。
+
 没有开关时不得执行 IR 变换。函数注解定义在 `include/ndkp.h`；当前注解仍需配合对应总开关。（`NDKP_STR_BIND` 会在模块级开启 bind 模式，但仍需 `-irobf-cse` 基础开关与 `-irobf-cse-bind-package=<包名>`。）
+
+### main-only 检测的 TU 范围（p19 开发态）
+
+`-irobf-{idadetect,timedetect,rootdetect,vmdetect,bandump,hidemaps,fakemaps}`
+只在当前编译单元定义了 `main` 时注入。没有 `main` 或只有声明时，每个请求的开关都会输出
+包含模块标识、`skipped`、`no defined main` 和 `TU scope` 的 warning；对应检测不注入。
+无 `main` 的普通 JNI 共享库不会自动改为在 `JNI_OnLoad` 或构造器运行这些检测。
+
+需要拒绝这种局部跳过时，额外使用 `-mllvm -irobf-main-entry-strict`。它只约束当前 TU：
+另一源文件定义了 `main` 也不能满足辅助 TU 的 strict 要求，所以应按源文件配置检测开关。
+单独开启 strict 不启用任何检测，不改变 IR。仅请求这七种检测而当前 TU 无 `main` 时，
+除诊断外保持 IR 不变；其他已请求的 CSE、VMP、证书绑定和自校验按各自规则处理。
+该诊断不能证明整个最终 SO 或进程是否具有其他保护。
+
+双 major 回归和可选的安全无 `main` 共享库设备语义测试见
+[`tests/main-entry/README.md`](../tests/main-entry/README.md)。p19 当前为开发候选，未发布。
 
 ### Release 去指纹（`-irobf-debug` 关闭时，默认）
 
@@ -114,7 +133,7 @@ Transforms/Obfuscation/
 
 > **关于 `.comment` 的彻底清零**：编译期只能去掉**本模块**的贡献。最终 `.so` 的 `.comment` 还来自官方 NDK 的 CRT/libc++/compiler-rt 目标与 lld，工具链把链接后的 `.so` 直接交给用户、没有 link 后处理入口，故无法在 clang 内清零。需要时在 link 后自行执行 `llvm-strip -R .comment <输出.so>`（该工具已随 NDK 提供）。注意本项目的 clang 版本串与官方 NDK clang 相同，`.comment` **并非**混淆工具链的唯一指纹，此项为纵深防御。
 
-VMP 执行状态、每函数数据缓冲区及解释器可变缓存按线程隔离；解释器链接后统一设置 TLS，内嵌只读字节码保持共享。2026-10-15 的 Android arm64 并发、按名称选择的递归及 VM→native→VM 回调回归通过。运行语义变更须重新跑 `bash tests/vmp/roundtrip.sh <ndk> <host> <adb-serial>`（见 [验证记录](../tests/VALIDATION.md)）。即使输入为 C，VMP 产物也需用 `clang++` 链接或等效配置 libc++，因为解释器使用 C++ 异常辅助函数。检测类 pass（`-irobf-{idadetect,timedetect,rootdetect,vmdetect,bandump,hidemaps,fakemaps}`）注入到 `main`；构建为可执行文件时生效，构建为 `.so`（无 `main`）时自动跳过。
+VMP 执行状态及解释器可变缓存按线程隔离，内嵌只读字节码保持共享。p9 起每次调用使用独立栈上数据帧，TLS 保存当前帧指针，避免嵌套调用恢复旧快照时撤销合法出参写入；原生异常在恢复帧后重抛。运行语义变更须重新跑 `bash tests/vmp/roundtrip.sh <ndk> <host> <adb-serial>` 和 `python tests/vmp/call_frames.py --ndk <ndk> --serial <adb-serial>`（见 [调用帧测试](../tests/vmp/README.md#p9-调用帧与原生异常)）。即使输入为 C，VMP 产物也需用 `clang++` 链接或等效配置 libc++，因为解释器使用 C++ 异常辅助函数。上述七种检测类 pass 的作用域见前文 main-only TU 说明。
 
 AArch64 后端混淆和对应的 Driver 参数尚未实现。
 
@@ -123,10 +142,11 @@ AArch64 后端混淆和对应的 Driver 参数尚未实现。
 只校验 VMP（`-irobf-vmp`）产出的每函数字节码 blob（`gv_code_seg_<fn>`）。该 blob 是编译期已知的常量字节（ChaCha 加密、无指针/无重定位、段 `.AProtect.data`），运行期解释器只读不写，故其内存字节恒等于编译期密文。
 
 - Pass 在**编译期**直接算出各 blob 的 FNV-1a64 并内嵌，注入一个 ELF 构造器（`ndkp_selfcheck_verify`，`llvm.global_ctors` 优先级 101）加载期用 **volatile 读**重算比对（volatile 防止优化器对已知常量把校验折成恒真、删掉），不符即调用与检测类 pass 相同的 report/kill（裸 syscall `getpid`+`kill(SIGKILL)`，返回时循环调用 `exit_group(127)`）终止（**主响应**）。
-- **纵深防御层（附，已真机验证生效）**：把各 blob 运行期哈希 XOR 累加进 `ndkp_selfcheck_runtime_acc`，并把 VMP 入口桩的密钥存改写为 `store (realkey ^ expected_acc) ^ load(runtime_acc)`（未篡改 `runtime_acc==expected_acc` 抵消回 `realkey`）。篡改任一 blob 字节 → `runtime_acc≠expected_acc` → key 错 → VMP 解释器 ChaCha 解出乱码 opcode → 崩溃。**这是真正的密码学绑定、非分支门禁**：即便 ① 的 kill 被 patch，篡改仍经此层破坏执行（真机：中和 kill 后未篡改正确、篡改即崩溃）。前提是 VMP 目标真正经解释器执行，由 `VMProtectPreparePass` 保证（见下）。
+- 哈希 XOR 累积值折入 VMP 入口密钥：`(realkey ^ expected_acc) ^ runtime_acc`，完整时抵消。FNV-1a64 不是密码学认证；修改检查器或同时修补期望值仍可能绕过。此机制不覆盖解释器机器码。
+- p7 可加 `-irobf-selfcheck-entry`，每次 VM 入口只复验当前函数 blob，将实测哈希再折入入口密钥；默认仍只在加载期校验。入口按 `ndkp.vmpkey.entry` 元数据定位，整数混淆后也能生效。需要同时开启 `-irobf-selfcheck` 和 `-irobf-vmp`。
 - 因此**无需链接后回填工具，也无需重定位归一化** —— 这是选「VMP 字节码」为校验对象（而非整个 `.text`）的原因。构造器注入使其在 `.so`（无 `main`）上也生效。
 - **依赖 `-irobf-vmp`**：无被虚拟化函数即无 blob，本开关 no-op。`NDKP_SELFCHECK` 注解为 opt-in 标记，实际由开关控制。
-- **范围**：只覆盖 VMP 字节码数据。VMP 自带的每 BB 加密无 blob 级 MAC（operand-level 字节翻转可被静默放过），本校验对整个 blob 做全量认证、篡改即加载期终止；但不覆盖解释器 `.text` 或非 VMP 代码。
+- **范围**：只覆盖 VMP 字节码数据。VMP 自带的每 BB 加密无 blob 级 MAC（operand-level 字节翻转可被静默放过），本校验对整个 blob 做哈希比对、失配即加载期终止；但不覆盖解释器 `.text` 或非 VMP 代码。
 
 ## 适配新版本
 

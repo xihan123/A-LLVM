@@ -16,15 +16,18 @@
 #include "llvm/Transforms/Obfuscation/StringEncryption.h"
 #include "llvm/Transforms/Obfuscation/CertBind.h"
 #include "llvm/Transforms/Obfuscation/cse_crypto.h"
+#include "llvm/Transforms/Obfuscation/SegmentedData.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Obfuscation/Utils.h"
 #include "llvm/Transforms/Utils/GlobalStatus.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/IPO/Attributor.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstIterator.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Transforms/Obfuscation/CryptoUtils.h"
@@ -37,6 +40,288 @@
 #define DEBUG_TYPE "string-encryption"
 
 using namespace llvm;
+
+static constexpr const char *RecheckMarker = "ndkp.cse.recheck.prepare";
+static constexpr const char *ScopedMarker = "ndkp.cse.scoped.prepare";
+static constexpr const char *ScopedAttr = "ndkp.cse.scoped";
+static constexpr const char *ScopedNounwind = "ndkp.cse.scoped.original-nounwind";
+
+static bool onlyAnnotationUses(Value *V, SmallPtrSetImpl<Value *> &Seen) {
+  if (V->use_empty()) return false;
+  if (!Seen.insert(V).second) return true;
+  for (User *U : V->users()) {
+    if (auto *GV = dyn_cast<GlobalVariable>(U)) {
+      if (GV->getName() != "llvm.global.annotations") return false;
+    } else if (!isa<Constant>(U) || !onlyAnnotationUses(U, Seen)) {
+      return false;
+    }
+  }
+  return true;
+}
+static constexpr const char *ScopedLowered = "ndkp.cse.scoped.lowered";
+
+static bool hasCseScopedAnnotation(Function &F) {
+  for (const std::string &A : readAnnotate(&F))
+    if (StringRef(A).rtrim('\0') == "ndkp.cse_scoped") return true;
+  return false;
+}
+
+static void rejectScoped(Function &F, StringRef Reason) {
+  report_fatal_error(Twine("NDKP_CSE_SCOPED ") + F.getName() + ": " + Reason);
+}
+
+void llvm::rejectCseScopedVmp(Module &M, bool Post) {
+  if (!isVMProtectEnabled() && !Post) return;
+  std::string List = getVMFunctionsList();
+  SmallVector<StringRef, 8> Names;
+  StringRef(List).split(Names, ';');
+  for (Function &F : M) {
+    if (F.isDeclaration() ||
+        !(F.hasFnAttribute(ScopedAttr) || (isCseScopedEnabled() && hasCseScopedAnnotation(F))))
+      continue;
+    std::string Annotations;
+    for (const std::string &A : readAnnotate(&F)) Annotations += StringRef(A).lower() + " ";
+    // Match the VMP selector, including novmp precedence and exact name-list entries.
+    bool Selected = Annotations.find("novmp") == std::string::npos &&
+        (Annotations.find("vmp") != std::string::npos || llvm::is_contained(Names, F.getName()));
+    if (Selected || F.getMetadata("ndkp.vmp.protected"))
+      rejectScoped(F, "business-function VMP/post is unsupported; compile the crypto runtime separately");
+  }
+}
+
+static bool scopedIntrinsicSupported(IntrinsicInst &I) {
+  if (isa<DbgInfoIntrinsic>(I) || isa<MemIntrinsic>(I)) return true;
+  switch (I.getIntrinsicID()) {
+  case Intrinsic::sideeffect:
+  case Intrinsic::assume:
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+  case Intrinsic::expect:
+  case Intrinsic::expect_with_probability:
+  case Intrinsic::abs:
+  case Intrinsic::smax:
+  case Intrinsic::smin:
+  case Intrinsic::umax:
+  case Intrinsic::umin:
+  case Intrinsic::bswap:
+  case Intrinsic::ctpop:
+  case Intrinsic::ctlz:
+  case Intrinsic::cttz:
+    return true;
+  default:
+    return false;
+  }
+}
+
+template <typename RegionFor>
+static SmallVector<GlobalVariable *, 8> validateScopedUses(Function &F, RegionFor Region) {
+  Type *Return = F.getReturnType();
+  if (!Return->isVoidTy() && !Return->isIntegerTy() && !Return->isFloatingPointTy())
+    rejectScoped(F, "only scalar or void returns are supported");
+  if (F.hasPersonalityFn() || F.hasFnAttribute(Attribute::ReturnsTwice) ||
+      F.hasFnAttribute(Attribute::NoReturn))
+    rejectScoped(F, "EH and nonlocal exits are unsupported");
+  for (Instruction &I : instructions(F)) {
+    if (I.isEHPad() || isa<InvokeInst>(I) || isa<ResumeInst>(I) ||
+        isa<CatchReturnInst>(I) || isa<CleanupReturnInst>(I) || isa<CallBrInst>(I) ||
+        isa<IndirectBrInst>(I) || isa<UnreachableInst>(I))
+      rejectScoped(F, "only ordinary function exits are supported");
+    if (auto *Call = dyn_cast<CallBase>(&I)) {
+      if (!isa<CallInst>(Call) || Call->isInlineAsm() || !Call->getCalledFunction() ||
+          Call->hasOperandBundles() || Call->isMustTailCall() ||
+          Call->hasFnAttr(Attribute::ReturnsTwice) || Call->doesNotReturn() || !Call->doesNotThrow())
+        rejectScoped(F, "calls must be direct, nounwind, and return normally (no bundles/musttail/returns_twice)");
+      if (auto *Intrinsic = dyn_cast<IntrinsicInst>(Call))
+        if (!scopedIntrinsicSupported(*Intrinsic))
+          rejectScoped(F, "unsupported intrinsic");
+    }
+  }
+
+  LowerConstantExpr(F);
+  using RegionKey = decltype(Region(static_cast<GlobalVariable *>(nullptr)));
+  std::map<Value *, std::set<RegionKey>> Origins;
+  SmallVector<GlobalVariable *, 8> Roots;
+  SmallPtrSet<GlobalVariable *, 8> RootSet;
+  SmallVector<Value *, 16> Work;
+  auto ReferencesRegion = [&](auto &&Self, Constant *C, SmallPtrSetImpl<Constant *> &Seen) -> bool {
+    if (!Seen.insert(C).second) return false;
+    if (auto *GV = dyn_cast<GlobalVariable>(C))
+      if (Region(GV)) return true;
+    for (Value *Op : C->operands())
+      if (auto *Nested = dyn_cast<Constant>(Op))
+        if (Self(Self, Nested, Seen)) return true;
+    return false;
+  };
+  for (Instruction &I : instructions(F)) {
+    for (Value *Op : I.operands()) {
+      auto *C = dyn_cast<Constant>(Op);
+      if (!C) continue;
+      SmallPtrSet<Constant *, 32> Seen;
+      if (!ReferencesRegion(ReferencesRegion, C, Seen)) continue;
+      auto *GV = dyn_cast<GlobalVariable>(C);
+      if (!GV || !Region(GV) || GV->getAddressSpace() != 0 || GV->isThreadLocal())
+        rejectScoped(F, "indirect global-pointer/aggregate string access is unsupported");
+      if (GV->getAlign().valueOrOne() > Align(4096))
+        rejectScoped(F, "literal alignment exceeds the supported 4096-byte minimum page alignment");
+      if (RootSet.insert(GV).second) {
+        Roots.push_back(GV);
+        Origins[GV].insert(Region(GV));
+        Work.push_back(GV);
+      }
+    }
+  }
+  if (Roots.empty()) rejectScoped(F, "requires direct protected constants in this function");
+  while (!Work.empty()) {
+    Value *P = Work.pop_back_val();
+    for (Use &U : P->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I || I->getFunction() != &F) continue;
+      bool Derived = (isa<GetElementPtrInst>(I) && U.getOperandNo() == 0) ||
+          (isa<BitCastInst>(I) && I->getType()->isPointerTy()) || isa<PHINode>(I) ||
+          (isa<SelectInst>(I) && U.getOperandNo() != 0);
+      if (!Derived) continue;
+      auto &Target = Origins[I];
+      size_t Before = Target.size();
+      Target.insert(Origins[P].begin(), Origins[P].end());
+      if (Target.size() != Before) Work.push_back(I);
+    }
+  }
+  auto FromRegion = [&](auto &&Self, Value *V, RegionKey Key, SmallPtrSetImpl<Value *> &Seen) -> bool {
+    if (!Seen.insert(V).second) return true;
+    if (auto *GV = dyn_cast<GlobalVariable>(V)) return Region(GV) == Key;
+    if (auto *GEP = dyn_cast<GetElementPtrInst>(V)) return Self(Self, GEP->getPointerOperand(), Key, Seen);
+    if (auto *Cast = dyn_cast<BitCastInst>(V)) return Self(Self, Cast->getOperand(0), Key, Seen);
+    if (auto *Phi = dyn_cast<PHINode>(V)) {
+      for (Value *Incoming : Phi->incoming_values())
+        if (!Self(Self, Incoming, Key, Seen)) return false;
+      return true;
+    }
+    if (auto *Select = dyn_cast<SelectInst>(V))
+      return Self(Self, Select->getTrueValue(), Key, Seen) && Self(Self, Select->getFalseValue(), Key, Seen);
+    return false;
+  };
+  for (auto &[P, Regions] : Origins) {
+    for (Use &U : P->uses()) {
+      auto *I = dyn_cast<Instruction>(U.getUser());
+      if (!I || I->getFunction() != &F) continue;
+      if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+        if (U.getOperandNo() == 0) {
+          if (!GEP->isInBounds()) rejectScoped(F, "scoped pointer GEP must be inbounds");
+          continue;
+        }
+      }
+      if ((isa<BitCastInst>(I) && I->getType()->isPointerTy()) || isa<PHINode>(I) ||
+          (isa<SelectInst>(I) && U.getOperandNo() != 0)) continue;
+      if (auto *Load = dyn_cast<LoadInst>(I)) {
+        if (Load->getPointerOperand() == P &&
+            !Load->getType()->isPtrOrPtrVectorTy() && !Load->getType()->isAggregateType()) {
+          if (Load->getAlign() > Align(4096))
+            rejectScoped(F, "load alignment exceeds the supported 4096-byte minimum page alignment");
+          continue;
+        }
+      }
+      if (auto *Compare = dyn_cast<ICmpInst>(I)) {
+        Value *Other = Compare->getOperand(1 - U.getOperandNo());
+        auto It = Origins.find(Other);
+        SmallPtrSet<Value *, 32> Seen;
+        if (Compare->isEquality() && (isa<ConstantPointerNull>(Other) ||
+            (Regions.size() == 1 && It != Origins.end() && It->second == Regions &&
+             FromRegion(FromRegion, P, *Regions.begin(), Seen) &&
+             FromRegion(FromRegion, Other, *Regions.begin(), Seen)))) continue;
+        rejectScoped(F, "pointer comparisons require null or values derived from the same region");
+      }
+      if (auto *Call = dyn_cast<CallBase>(I)) {
+        if (Call->isArgOperand(&U) && Call->doesNotCapture(Call->getArgOperandNo(&U))) {
+          unsigned ArgNo = Call->getArgOperandNo(&U);
+          Function *Callee = Call->getCalledFunction();
+          if (Call->getParamAlign(ArgNo).valueOrOne() > Align(4096) ||
+              (ArgNo < Callee->arg_size() && Callee->getParamAlign(ArgNo).valueOrOne() > Align(4096)))
+            rejectScoped(F, "consumer alignment exceeds the supported 4096-byte minimum page alignment");
+          if (auto *Memory = dyn_cast<MemIntrinsic>(Call)) {
+            if (Memory->getRawDest() == P) rejectScoped(F, "writes to scoped literals are unsupported");
+          } else if (isa<IntrinsicInst>(Call)) {
+            rejectScoped(F, "intrinsics may not consume scoped pointers");
+          }
+          continue;
+        }
+      }
+      rejectScoped(F, "scoped pointers may only be read or passed to captures(none) consumers; stores/returns/ptrtoint are unsupported");
+    }
+  }
+  for (Instruction &I : instructions(F))
+    if (auto *Call = dyn_cast<CallInst>(&I)) Call->setTailCallKind(CallInst::TCK_None);
+  return Roots;
+}
+
+static GlobalVariable *originalScopedRegion(GlobalVariable *GV) {
+  if (!GV || !GV->hasInitializer()) return nullptr;
+  auto *Data = dyn_cast<ConstantDataSequential>(GV->getInitializer());
+  if (!Data || (!Data->isString() && !Data->getElementType()->isIntegerTy(16))) return nullptr;
+  if (!GV->isConstant()) report_fatal_error("NDKP_CSE_SCOPED requires immutable literal globals");
+  return GV;
+}
+
+static void clearCseEffects(Module &M, bool PreserveNoUnwind = false) {
+  const Attribute::AttrKind Effects[] = {Attribute::Memory, Attribute::NoSync,
+      Attribute::NoFree, Attribute::WillReturn, Attribute::MustProgress,
+      Attribute::Speculatable, Attribute::NoRecurse, Attribute::NoUnwind};
+  for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    for (auto Kind : Effects)
+      if (!PreserveNoUnwind || Kind != Attribute::NoUnwind) F.removeFnAttr(Kind);
+    for (Instruction &I : instructions(F))
+      if (auto *Call = dyn_cast<CallBase>(&I))
+        for (auto Kind : Effects)
+          if (!PreserveNoUnwind || Kind != Attribute::NoUnwind) Call->removeFnAttr(Kind);
+  }
+}
+
+PreservedAnalyses llvm::CseRecheckPreparePass::run(Module &M,
+                                                  ModuleAnalysisManager &) {
+  rejectCseScopedVmp(M, false);
+  SmallVector<GlobalValue *, 8> Marked;
+  for (Function &F : M) {
+    if (F.isDeclaration()) continue;
+    bool Recheck = false;
+    for (const std::string &A : readAnnotate(&F))
+      Recheck |= StringRef(A).rtrim('\0') == "ndkp.cse_recheck";
+    bool Scoped = isCseScopedEnabled() && hasCseScopedAnnotation(F) && !F.hasFnAttribute(ScopedLowered);
+    if (Scoped) {
+      if (!F.hasFnAttribute(ScopedNounwind) && !F.doesNotThrow())
+        rejectScoped(F, "requires an original nounwind contract");
+      validateScopedUses(F, originalScopedRegion);
+      F.addFnAttr(ScopedAttr);
+      F.addFnAttr(ScopedNounwind);
+      F.addFnAttr("disable-tail-calls", "true");
+    }
+    if (Recheck || Scoped) {
+      F.removeFnAttr(Attribute::AlwaysInline);
+      F.addFnAttr(Attribute::NoInline);
+      // noinline alone still permits DCE/CSE of calls with unused results.
+      IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+      B.CreateCall(Intrinsic::getDeclaration(&M, Intrinsic::sideeffect))
+          ->setMetadata(Scoped ? ScopedMarker : RecheckMarker, MDNode::get(M.getContext(), {}));
+      Marked.push_back(&F);
+    }
+  }
+  if (Marked.empty()) return PreservedAnalyses::all();
+  // Prevent IPSCCP from cloning a specialized, unannotated checkpoint body.
+  appendToCompilerUsed(M, Marked);
+  // Caller const/pure contracts can otherwise delete marked calls before lowering.
+  clearCseEffects(M, true);
+  return PreservedAnalyses::none();
+}
+
+void llvm::removeCseRecheckMarkers(Module &M) {
+  SmallVector<Instruction *, 8> Markers;
+  for (Function &F : M)
+    for (Instruction &I : instructions(F))
+      if (auto *Call = dyn_cast<IntrinsicInst>(&I))
+        if (Call->getIntrinsicID() == Intrinsic::sideeffect &&
+            (I.getMetadata(RecheckMarker) || I.getMetadata(ScopedMarker)))
+          Markers.push_back(&I);
+  for (Instruction *I : Markers) I->eraseFromParent();
+}
 
 //===----------------------------------------------------------------------===//
 // 字符串加密强化（-irobf-cse-perkey / -irobf-cse-bind）编译期原语。
@@ -152,13 +437,13 @@ static uint32_t hardenedCapacity(size_t Bytes) {
 
 // 0 = uninitialized, 1 = initializing, 2 = published. Only the winning
 // thread writes the buffer; acquire/release also publishes non-atomic bytes.
-static BasicBlock *emitOnceGuard(IRBuilder<> &B, GlobalVariable *State,
+static BasicBlock *emitOnceGuard(IRBuilder<> &B, Value *State,
                                  BasicBlock *Body, BasicBlock *Done) {
   Function *F = Body->getParent();
   LLVMContext &Ctx = F->getContext();
   BasicBlock *Claim = BasicBlock::Create(Ctx, "once.claim", F);
   BasicBlock *Wait = BasicBlock::Create(Ctx, "once.wait", F);
-  State->setAlignment(Align(4));
+  if (auto *Global = dyn_cast<GlobalVariable>(State)) Global->setAlignment(Align(4));
   auto *Ready = B.CreateLoad(B.getInt32Ty(), State);
   Ready->setAtomic(AtomicOrdering::Acquire);
   B.CreateCondBr(B.CreateICmpEQ(Ready, B.getInt32(2)), Done, Claim);
@@ -174,7 +459,7 @@ static BasicBlock *emitOnceGuard(IRBuilder<> &B, GlobalVariable *State,
   return Claim;
 }
 
-static void emitOncePublish(IRBuilder<> &B, GlobalVariable *State) {
+static void emitOncePublish(IRBuilder<> &B, Value *State) {
   auto *Store = B.CreateStore(B.getInt32(2), State);
   Store->setAtomic(AtomicOrdering::Release);
 }
@@ -231,10 +516,16 @@ namespace {
 		GlobalVariable *HardenedRegions = nullptr;
 		GlobalVariable *HardenedModule = nullptr;
 		Function *HardenedDecode = nullptr;
+		Function *HardenedStringDecrypt = nullptr;
+		Function *HardenedAcquire = nullptr;
 		uint32_t HardenedSize = 0;
+		std::map<unsigned, std::pair<GlobalVariable *, unsigned>> SegmentEntries;
+		void buildSegmentedTable(Module &M);
 		void buildHardenedTable(Module &M);
-		Function *buildHardenedModuleDecode(Module &M);
-		Function *buildHardenedDecrypt(Module &M, const CSPEntry *Entry);
+		Function *buildHardenedModuleDecode(Module &M, bool Recheck = false, bool Scoped = false,
+                                         bool Register = false);
+		Function *buildImageRecheck(Module &M);
+		Function *buildHardenedDecrypt(Module &M);
 		bool UsePerKey = false;   ///< ChaCha8 派生密钥（不内联存储密钥）
 		bool UseBind = false;     ///< 把运行期包名哈希折进 pepper（蕴含 UsePerKey）
 		std::string BindPackage;  ///< 期望包名（构建期，-irobf-cse-bind-package）
@@ -292,6 +583,7 @@ namespace {
 		CSUser *getPointedCSUser(GlobalVariable *GV);
 
 		bool processConstantStringUse(Function *F);
+		bool processScopedConstantStringUse(Function *F);
 
 		void deleteUnusedGlobalVariable();
 
@@ -338,6 +630,27 @@ bool StringEncryption::runOnModule(Module &M) {
 	// 字符串加密强化模式判定（默认全关 ⇒ 与基线逐字节一致的旧路径）。
 	// bind 蕴含 perkey；bind 亦可由模块级 NDKP_STR_BIND 注解开启。
 	UseHardened = isCseHardenedEnabled();
+  // Capture annotations before CSE rewrites their backing string globals.
+  SmallVector<Function *, 8> Checkpoints;
+  if (UseHardened)
+    for (Function &F : M) {
+      if (F.isDeclaration()) continue;
+      for (const std::string &A : readAnnotate(&F))
+        if (StringRef(A).rtrim('\0') == "ndkp.cse_recheck") {
+          Checkpoints.push_back(&F);
+          break;
+        }
+    }
+
+  if (isCseScopedEnabled())
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.hasFnAttribute(ScopedLowered)) continue;
+      if (F.hasFnAttribute(ScopedAttr) || hasCseScopedAnnotation(F)) {
+        if (!F.hasFnAttribute(ScopedNounwind))
+          rejectScoped(F, "missing original nounwind contract; compile through the prepare pass");
+        F.addFnAttr(ScopedAttr);
+      }
+    }
 	UseBind = isCseBindEnabled() || moduleHasStrBindAnnotation(M);
 	UsePerKey = isCsePerKeyEnabled() || UseBind;
 	if (UseBind) {
@@ -367,10 +680,18 @@ bool StringEncryption::runOnModule(Module &M) {
 
 	for (GlobalVariable &GV : M.globals()) {
 		// 跳过没有初始化器的全局变量
-		if (!GV.hasInitializer() ||
+		if (!GV.hasInitializer() || GV.getSection() == ".text.ndkp.qseg.refs" ||
 		    GV.hasDLLExportStorageClass() || GV.isDLLImportDependent()) {
 			continue;
 		}
+    // Only private constant strings can be annotation labels/source paths.
+    auto *Annotation = dyn_cast<ConstantDataArray>(GV.getInitializer());
+    SmallPtrSet<Value *, 8> AnnotationUses;
+    if (UseHardened && GV.hasLocalLinkage() && GV.isConstant() &&
+        Annotation && Annotation->isCString() && onlyAnnotationUses(&GV, AnnotationUses)) {
+      GV.setName("ndkp_cse_annotation");
+      continue;
+    }
 		// VMP 产物不得入字符串池：gv_code_seg_* 等字节码 blob 是 SelfCheck 的校验
 		// 对象（.AProtect.data 常量），入池会被加密搬进密文表并删除原常量，SelfCheck
 		// 随后扫不到 blob 而静默 no-op。名单与 isValidToEncrypt 的排除保持一致。
@@ -426,7 +747,7 @@ bool StringEncryption::runOnModule(Module &M) {
 				}
 				Entry->ID = static_cast<unsigned>(ConstantStringPool.size());
 				Type *BufferTy = CDS->getType();
-				if (UseHardened)
+				if (UseHardened && !isSegmentedDataEnabled())
 					BufferTy = ArrayType::get(CDS->getElementType(),
 					    hardenedCapacity(Entry->Data.size()) - 16);
 				Constant *ZeroInit = Constant::getNullValue(BufferTy);
@@ -434,8 +755,7 @@ bool StringEncryption::runOnModule(Module &M) {
 				    ZeroInit, "dec" + Twine::utohexstr(Entry->ID) + GV.getName());
 				GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 				    Zero, "dec_status_" + Twine::utohexstr(Entry->ID) + GV.getName());
-				DecGV->setSection(".AProtect.data");
-				DecStatus->setSection(".AProtect.data");
+				DecStatus->setAlignment(Align(4));
 				DecGV->setAlignment(MaybeAlign(GV.getAlignment()));
 				DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 				DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
@@ -458,7 +778,7 @@ bool StringEncryption::runOnModule(Module &M) {
 					}
 					Entry->ID = static_cast<unsigned>(ConstantStringPool.size());
 					Type *BufferTy = CDS->getType();
-					if (UseHardened)
+					if (UseHardened && !isSegmentedDataEnabled())
 						BufferTy = ArrayType::get(EltTy,
 						    (hardenedCapacity(Entry->Data16.size() * 2) - 16) / 2);
 					Constant *ZeroInit = Constant::getNullValue(BufferTy);
@@ -466,8 +786,7 @@ bool StringEncryption::runOnModule(Module &M) {
 					    ZeroInit, "dec" + Twine::utohexstr(Entry->ID) + GV.getName());
 					GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 					    Zero, "dec_status_" + Twine::utohexstr(Entry->ID) + GV.getName());
-					DecGV->setSection(".AProtect.data");
-					DecStatus->setSection(".AProtect.data");
+					DecStatus->setAlignment(Align(4));
 					DecGV->setAlignment(MaybeAlign(GV.getAlignment()));
 					DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 					DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
@@ -482,12 +801,27 @@ bool StringEncryption::runOnModule(Module &M) {
 		}
 	}
 
-	if (UseHardened && ConstantStringPool.empty())
+	if (UseHardened && ConstantStringPool.empty()) {
+		if (!Checkpoints.empty()) {
+      if (isSegmentedDataEnabled())
+        report_fatal_error("NDKP_CSE_RECHECK requires protected constants in a segmented module");
+      Function *Guard = buildImageRecheck(M);
+      for (Function *F : Checkpoints) {
+        IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+        fixEH(B.CreateCall(Guard));
+      }
+      clearCseEffects(M);
+      removeCseRecheckMarkers(M);
+      return true;
+    }
 		return false;
+	}
 
 	// 强化模式下：先建 pepper 分片 + 一次性共享解码核心（bind 时含包名 key）。
-	if (UseHardened && !ConstantStringPool.empty())
+	if (UseHardened && !ConstantStringPool.empty()) {
 		buildHardenedTable(M);
+		HardenedStringDecrypt = buildHardenedDecrypt(M);
+	}
 	if (UsePerKey && !UseHardened) {
 		PepperLo = RandomEngine.get_uint64_t();
 		PepperHi = RandomEngine.get_uint64_t();
@@ -521,10 +855,7 @@ bool StringEncryption::runOnModule(Module &M) {
 	}
 
 	for (CSPEntry *Entry : ConstantStringPool) {
-		if (UseHardened) {
-			Entry->DecFunc = buildHardenedDecrypt(M, Entry);
-			continue;
-		}
+		if (UseHardened) continue;
 		if (!UsePerKey) {
 			// 基线：位置相关字节链式密码 + 内联密钥（不改动已验证路径）。
 			if (!Entry->IsUTF16) {
@@ -599,12 +930,10 @@ bool StringEncryption::runOnModule(Module &M) {
 			Constant *ZeroInit = Constant::getNullValue(EltType);
 			GlobalVariable *DecGV = new GlobalVariable(M, EltType, false, GlobalValue::PrivateLinkage,
 			    ZeroInit, "dec_" + GV->getName());
-			DecGV->setSection(".AProtect.data");
 			DecGV->setAlignment(MaybeAlign(GV->getAlignment()));
 			DecGV->setMetadata("noobf", MDNode::get(Ctx, {}));
 			GlobalVariable *DecStatus = new GlobalVariable(M, Type::getInt32Ty(Ctx), false, GlobalValue::PrivateLinkage,
 			    Zero, "dec_status_" + GV->getName());
-			DecStatus->setSection(".AProtect.data");
 			DecStatus->setMetadata("noobf", MDNode::get(Ctx, {}));
 			CSUser *User = new CSUser(EltType, GV, DecGV);
 			User->DecStatus = DecStatus;
@@ -795,9 +1124,17 @@ bool StringEncryption::runOnModule(Module &M) {
 
 	deleteUnusedGlobalVariable();
 	for (CSPEntry *Entry : ConstantStringPool) {
-		if (Entry->DecFunc->use_empty()) {
+		if (Entry->DecFunc && Entry->DecFunc->use_empty()) {
 			Entry->DecFunc->eraseFromParent();
 		}
+		if (isCseScopedEnabled()) {
+			if (Entry->DecGV->use_empty()) Entry->DecGV->eraseFromParent();
+			if (Entry->DecStatus->use_empty()) Entry->DecStatus->eraseFromParent();
+		}
+	}
+	if (HardenedStringDecrypt && HardenedStringDecrypt->use_empty()) {
+		HardenedStringDecrypt->eraseFromParent();
+		HardenedStringDecrypt = nullptr;
 	}
 	// 若全部薄封装被擦除，共享解码核心/包名 key 亦无用户，回收之。
 	if (SharedDecodeFunc && SharedDecodeFunc->use_empty()) {
@@ -809,18 +1146,16 @@ bool StringEncryption::runOnModule(Module &M) {
 		PkgKeyFunc = nullptr;
 	}
   if (UseHardened) {
+    if (!Checkpoints.empty()) {
+      Function *Recheck = buildHardenedModuleDecode(M, true);
+      for (Function *F : Checkpoints) {
+        IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+        B.CreateCall(Recheck);
+      }
+    }
     // Decoding adds writes, synchronization and allocation. Pre-pass inferred
     // effects on callers/calls are stale and would miscompile subsequent LTO.
-    const Attribute::AttrKind Effects[] = {Attribute::Memory, Attribute::NoSync,
-        Attribute::NoFree, Attribute::WillReturn, Attribute::MustProgress,
-        Attribute::Speculatable, Attribute::NoRecurse, Attribute::NoUnwind};
-    for (Function &F : M) {
-      if (F.isDeclaration()) continue;
-      for (auto Kind : Effects) F.removeFnAttr(Kind);
-      for (Instruction &I : instructions(F))
-        if (auto *Call = dyn_cast<CallBase>(&I))
-          for (auto Kind : Effects) Call->removeFnAttr(Kind);
-    }
+    clearCseEffects(M);
     Changed = true;
   }
 	return Changed;
@@ -1294,6 +1629,7 @@ Function *StringEncryption::buildChaChaDecodeFunc(Module &M) {
 // 签名与基线一致 (plain, data)，data 直接指向密文（表里已无内联密钥）。
 // The sealer rewrites only this retained data blob, never code or relocations.
 void StringEncryption::buildHardenedTable(Module &M) {
+  if (isSegmentedDataEnabled()) { buildSegmentedTable(M); return; }
   using namespace ndkp_cse;
   LLVMContext &Ctx = M.getContext();
   Type *I32 = Type::getInt32Ty(Ctx), *Ptr = PointerType::get(Ctx, 0);
@@ -1383,19 +1719,54 @@ void StringEncryption::buildHardenedTable(Module &M) {
   HardenedModule->setAlignment(Align(8));
   HardenedModule->setMetadata("noobf", MDNode::get(Ctx, {}));
   HardenedDecode = buildHardenedModuleDecode(M);
+  appendToGlobalCtors(M, buildHardenedModuleDecode(M, false, false, true), 102);
 }
 
-Function *StringEncryption::buildHardenedModuleDecode(Module &M) {
+Function *StringEncryption::buildImageRecheck(Module &M) {
   LLVMContext &Ctx = M.getContext();
-  Type *Ptr = PointerType::get(Ctx, 0);
-  auto *ModuleTy = cast<StructType>(HardenedModule->getValueType());
-  auto *Expected = cast<ConstantStruct>(HardenedModule->getInitializer());
-  Function *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), {Ptr, Ptr}, false),
-      GlobalValue::PrivateLinkage, "ndkp_cse_module_decode", &M);
+  auto *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), false),
+      GlobalValue::PrivateLinkage, "ndkp_cse_image_recheck", M);
   F->addFnAttr(Attribute::NoInline);
   F->setMetadata("noobf", MDNode::get(Ctx, {}));
-  FunctionCallee Decode = M.getOrInsertFunction("ndkp_cse_decode_region_v1",
-      FunctionType::get(Type::getVoidTy(Ctx), {Ptr, Ptr, Ptr}, false));
+  IRBuilder<> B(BasicBlock::Create(Ctx, "entry", F));
+  auto Verify = M.getOrInsertFunction("ndkp_cse_recheck_image_v1",
+      FunctionType::get(B.getVoidTy(), {PointerType::get(Ctx, 0)}, false));
+  cast<Function>(Verify.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
+  B.CreateCall(Verify, {F}); B.CreateRetVoid();
+  // All pool registrations (102) precede zero-pool load/entry checks (103).
+  appendToGlobalCtors(M, F, 103);
+  return F;
+}
+
+Function *StringEncryption::buildHardenedModuleDecode(Module &M, bool Recheck, bool Scoped,
+                                                       bool Register) {
+  if (isSegmentedDataEnabled()) {
+    if (!Recheck) report_fatal_error("unexpected segmented module decode");
+    auto *F = Function::Create(FunctionType::get(Type::getVoidTy(M.getContext()), false),
+        GlobalValue::PrivateLinkage, "ndkp_cse_module_recheck_v2", M);
+    F->setMetadata("noobf", MDNode::get(M.getContext(), {}));
+    IRBuilder<> B(BasicBlock::Create(M.getContext(), "entry", F));
+    auto Verify = M.getOrInsertFunction("ndkp_qseg_recheck", F->getFunctionType());
+    cast<Function>(Verify.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
+    B.CreateCall(Verify); B.CreateRetVoid();
+    return F;
+  }
+  LLVMContext &Ctx = M.getContext();
+  Type *Ptr = PointerType::get(Ctx, 0);
+  Type *Return = Scoped ? Ptr : Type::getVoidTy(Ctx);
+  auto *ModuleTy = cast<StructType>(HardenedModule->getValueType());
+  auto *Expected = cast<ConstantStruct>(HardenedModule->getInitializer());
+  SmallVector<Type *, 3> Args;
+  if (!Recheck && !Register) Args = {Ptr, Ptr};
+  Function *F = Function::Create(FunctionType::get(Return, Args, false),
+      GlobalValue::PrivateLinkage,
+      Register ? "ndkp_cse_module_register" : Recheck ? "ndkp_cse_module_recheck" : Scoped ? "ndkp_cse_module_acquire" : "ndkp_cse_module_decode", &M);
+  F->addFnAttr(Attribute::NoInline);
+  F->setMetadata("noobf", MDNode::get(Ctx, {}));
+  Args = Register ? SmallVector<Type *, 3>{Ptr, Ptr} : Recheck ? SmallVector<Type *, 3>{Ptr} : SmallVector<Type *, 3>{Ptr, Ptr, Ptr};
+  FunctionCallee Decode = M.getOrInsertFunction(
+      Register ? "ndkp_cse_register_module_v1" : Recheck ? "ndkp_cse_recheck_module_v1" : Scoped ? "ndkp_cse_acquire_region_v1" : "ndkp_cse_decode_region_v1",
+      FunctionType::get(Return, Args, false));
   if (auto *Helper = dyn_cast<Function>(Decode.getCallee()))
     Helper->setVisibility(GlobalValue::HiddenVisibility);
   BasicBlock *Enter = BasicBlock::Create(Ctx, "entry", F);
@@ -1418,32 +1789,82 @@ Function *StringEncryption::buildHardenedModuleDecode(Module &M) {
   // Use precisely the checked values; do not reread a mutable descriptor in the runtime.
   Value *LocalModule = B.CreateAlloca(ModuleTy);
   B.CreateStore(Snapshot, LocalModule);
-  B.CreateCall(Decode, {F->getArg(0), LocalModule, F->getArg(1)});
-  B.CreateRetVoid();
+  if (Scoped)
+    B.CreateRet(B.CreateCall(Decode, {LocalModule, F->getArg(0), F->getArg(1)}));
+  else if (Register)
+    B.CreateCall(Decode, {LocalModule, HardenedModule});
+  else if (Recheck)
+    B.CreateCall(Decode, {LocalModule});
+  else
+    B.CreateCall(Decode, {F->getArg(0), LocalModule, F->getArg(1)});
+  if (!Scoped) B.CreateRetVoid();
   B.SetInsertPoint(Fail);
   Value *Null = ConstantPointerNull::get(cast<PointerType>(Ptr));
-  B.CreateCall(Decode, {F->getArg(0), Null, Null});
+  if (Scoped)
+    B.CreateCall(Decode, {Null, Null, F->getArg(1)});
+  else if (Register)
+    B.CreateCall(Decode, {Null, Null});
+  else if (Recheck)
+    B.CreateCall(Decode, {Null});
+  else
+    B.CreateCall(Decode, {F->getArg(0), Null, Null});
   B.CreateUnreachable();
   return F;
 }
 
-Function *StringEncryption::buildHardenedDecrypt(Module &M, const CSPEntry *Entry) {
+Function *StringEncryption::buildHardenedDecrypt(Module &M) {
   LLVMContext &Ctx = M.getContext();
   Type *Ptr = PointerType::get(Ctx, 0);
-  Function *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), {Ptr, Ptr}, false),
-      GlobalValue::PrivateLinkage, "ndkp_decrypt_string_" + Twine::utohexstr(Entry->ID), &M);
+  SmallVector<Type *, 6> Parameters = {Ptr, Ptr, Ptr};
+  if (isSegmentedDataEnabled())
+    Parameters.append(3, Type::getInt32Ty(Ctx));
+  Function *F = Function::Create(FunctionType::get(Type::getVoidTy(Ctx), Parameters, false),
+      GlobalValue::PrivateLinkage, "ndkp_decrypt_string_hardened", &M);
   F->setMetadata("noobf", MDNode::get(Ctx, {}));
+  F->addFnAttr(Attribute::NoInline);
   BasicBlock *Enter = BasicBlock::Create(Ctx, "Enter", F);
   BasicBlock *Body = BasicBlock::Create(Ctx, "Body", F);
   BasicBlock *Exit = BasicBlock::Create(Ctx, "Exit", F);
-  IRBuilder<> B(Enter); emitOnceGuard(B, Entry->DecStatus, Body, Exit);
+  IRBuilder<> B(Enter); emitOnceGuard(B, F->getArg(1), Body, Exit);
   B.SetInsertPoint(Body);
-  Value *Region = B.CreateInBoundsGEP(HardenedRegions->getValueType(), HardenedRegions,
-      {B.getInt32(0), B.getInt32(Entry->ID)});
-  B.CreateCall(HardenedDecode, {F->getArg(0), Region});
-  emitOncePublish(B, Entry->DecStatus); B.CreateBr(Exit);
+  if (isSegmentedDataEnabled()) {
+    auto Copy = M.getOrInsertFunction("ndkp_qseg_copy",
+        FunctionType::get(B.getVoidTy(), {Ptr, Ptr, B.getInt32Ty(), B.getInt32Ty(), B.getInt32Ty()}, false));
+    cast<Function>(Copy.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
+    B.CreateCall(Copy, {F->getArg(0), F->getArg(2), F->getArg(3), F->getArg(4), F->getArg(5)});
+  } else {
+    B.CreateCall(HardenedDecode, {F->getArg(0), F->getArg(2)});
+  }
+  emitOncePublish(B, F->getArg(1)); B.CreateBr(Exit);
   B.SetInsertPoint(Exit); B.CreateRetVoid();
   return F;
+}
+
+void StringEncryption::buildSegmentedTable(Module &M) {
+  if (UseBind) report_fatal_error("segmented-data v1 supports certificate binding, not package binding");
+  std::vector<uint8_t> Block;
+  std::vector<std::pair<unsigned, unsigned>> Pending;
+  auto Flush = [&]() {
+    if (Block.empty()) return;
+    auto *Ref = stageSegment(M, "cse", 2, Block);
+    for (auto [ID, Offset] : Pending) SegmentEntries[ID] = {Ref, Offset};
+    ndkp_cse::wipe(Block.data(), Block.size()); Block.clear(); Pending.clear();
+  };
+  for (CSPEntry *Entry : ConstantStringPool) {
+    std::vector<uint8_t> Bytes = Entry->Data;
+    if (Entry->IsUTF16) {
+      Bytes.clear();
+      for (uint16_t V : Entry->Data16) { Bytes.push_back(uint8_t(V)); Bytes.push_back(uint8_t(V >> 8)); }
+    }
+    if (Block.size() + Bytes.size() > 32768) Flush();
+    Pending.push_back({Entry->ID, unsigned(Block.size())});
+    Block.insert(Block.end(), Bytes.begin(), Bytes.end()); Entry->Offset = 0;
+    ndkp_cse::wipe(Bytes.data(), Bytes.size());
+  }
+  Flush();
+  auto *Init = ConstantDataArray::get(M.getContext(), ArrayRef<uint8_t>({0}));
+  HardenedBlob = new GlobalVariable(M, Init->getType(), true, GlobalValue::PrivateLinkage, Init, "ndkp_cse_v2_unused");
+  HardenedBlob->setMetadata("noobf", MDNode::get(M.getContext(), {}));
 }
 
 Function *StringEncryption::buildDecryptFunctionChaCha(Module *M, const StringEncryption::CSPEntry *Entry) {
@@ -1610,14 +2031,71 @@ void StringEncryption::collectReferencedEntries(Constant *CV,
 	}
 }
 
+bool StringEncryption::processScopedConstantStringUse(Function *F) {
+  if (F->hasFnAttribute(ScopedLowered)) return false;
+  if (!ArgsOptions->toObfuscate(ArgsOptions->cseOpt(), F).isEnabled())
+    rejectScoped(*F, "may not disable CSE on a scoped function");
+  SmallVector<GlobalVariable *, 8> Roots = validateScopedUses(*F, [&](GlobalVariable *GV) {
+    return resolveCSPEntryGlobal(GV);
+  });
+  std::map<unsigned, CSPEntry *> Entries;
+  for (GlobalVariable *GV : Roots) Entries[resolveCSPEntryGlobal(GV)->ID] = resolveCSPEntryGlobal(GV);
+  SmallVector<std::pair<Use *, CSPEntry *>, 16> Rewrites;
+  SmallVector<ReturnInst *, 8> Returns;
+  for (Instruction &I : instructions(F)) {
+    if (auto *Return = dyn_cast<ReturnInst>(&I)) Returns.push_back(Return);
+    for (Use &U : I.operands())
+      if (auto *GV = dyn_cast<GlobalVariable>(U.get()))
+        if (CSPEntry *Entry = resolveCSPEntryGlobal(GV)) Rewrites.emplace_back(&U, Entry);
+  }
+  Module &M = *F->getParent();
+  LLVMContext &Ctx = M.getContext();
+  Type *Ptr = PointerType::get(Ctx, 0);
+  StructType *LeaseTy = StructType::get(Ctx, {Ptr, Type::getInt64Ty(Ctx), Type::getInt32Ty(Ctx)});
+  if (M.getDataLayout().getTypeAllocSize(LeaseTy).getFixedValue() != 24)
+    rejectScoped(*F, "unexpected scoped lease ABI");
+  if (!HardenedAcquire) HardenedAcquire = buildHardenedModuleDecode(M, false, true);
+  auto Release = M.getOrInsertFunction("ndkp_cse_release_region_v1",
+      FunctionType::get(Type::getVoidTy(Ctx), {Ptr}, false));
+  cast<Function>(Release.getCallee())->setVisibility(GlobalValue::HiddenVisibility);
+  std::map<CSPEntry *, Value *> Pointers;
+  SmallVector<Value *, 8> Leases;
+  IRBuilder<> B(&*F->getEntryBlock().getFirstInsertionPt());
+  for (auto &[ID, Entry] : Entries) {
+    auto *Lease = B.CreateAlloca(LeaseTy, nullptr, "cse.scoped.lease." + Twine(ID));
+    Lease->setAlignment(Align(8));
+    B.CreateStore(Constant::getNullValue(LeaseTy), Lease);
+    Value *Region = B.CreateInBoundsGEP(HardenedRegions->getValueType(), HardenedRegions,
+        {B.getInt32(0), B.getInt32(ID)});
+    Pointers[Entry] = B.CreateCall(HardenedAcquire, {Region, Lease}, "cse.scoped.data." + Twine(ID));
+    Leases.push_back(Lease);
+  }
+  for (auto &[Operand, Entry] : Rewrites) {
+    if (Operand->get() != Entry->DecGV)
+      MaybeDeadGlobalVars.insert(cast<GlobalVariable>(Operand->get()));
+    Operand->set(Pointers.at(Entry));
+  }
+  for (ReturnInst *Return : Returns) {
+    IRBuilder<> Cleanup(Return);
+    for (Value *Lease : llvm::reverse(Leases)) Cleanup.CreateCall(Release, {Lease});
+  }
+  F->addFnAttr(ScopedLowered);
+  return true;
+}
+
 bool StringEncryption::processConstantStringUse(Function *F) {
+	if (F->hasFnAttribute(ScopedAttr)) return processScopedConstantStringUse(F);
 	auto opt = ArgsOptions->toObfuscate(ArgsOptions->cseOpt(), F);
 	if (!opt.isEnabled()) {
 		return false;
 	}
 	LLVMContext &Ctx = F->getContext();
 	LowerConstantExpr(*F);
+	// Edge splitting and injected calls must not extend the instruction scan.
+	SmallVector<Instruction *, 64> OriginalInstructions;
+	for (Instruction &Inst : instructions(F)) OriginalInstructions.push_back(&Inst);
 	SmallPtrSet<GlobalVariable *, 16> LiveBuffers;
+	std::map<std::pair<BasicBlock *, bool>, SmallPtrSet<GlobalVariable *, 16>> PhiEdgeBuffers;
 	bool Changed = false;
 
 	auto getSafeInsertPoint = [](Instruction *Inst) -> Instruction * {
@@ -1644,11 +2122,25 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 		}
 		IRBuilder<> IRB(getSafeInsertPoint(InsertBefore));
 		Value *OutBuf = IRB.CreateBitCast(Entry->DecGV, PointerType::get(Ctx, 0));
-		Value *Data = IRB.CreateInBoundsGEP(
-		                  EncryptedStringTable->getValueType(),
-		                  EncryptedStringTable,
-		                  {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
-		fixEH(IRB.CreateCall(Entry->DecFunc, {OutBuf, Data}));
+		if (UseHardened) {
+			SmallVector<Value *, 6> Arguments = {OutBuf, Entry->DecStatus};
+			if (isSegmentedDataEnabled()) {
+				auto [Ref, Offset] = SegmentEntries.at(Entry->ID);
+				unsigned Length = Entry->IsUTF16 ? Entry->Data16.size() * 2 : Entry->Data.size();
+				Arguments.append({Ref, IRB.getInt32(Offset), IRB.getInt32(Length),
+				                  IRB.getInt32(Entry->IsUTF16 ? 2 : 1)});
+			} else {
+				Arguments.push_back(IRB.CreateInBoundsGEP(HardenedRegions->getValueType(), HardenedRegions,
+				    {IRB.getInt32(0), IRB.getInt32(Entry->ID)}));
+			}
+			fixEH(IRB.CreateCall(HardenedStringDecrypt, Arguments));
+		} else {
+			Value *Data = IRB.CreateInBoundsGEP(
+			                  EncryptedStringTable->getValueType(),
+			                  EncryptedStringTable,
+			                  {IRB.getInt32(0), IRB.getInt32(Entry->Offset)});
+			fixEH(IRB.CreateCall(Entry->DecFunc, {OutBuf, Data}));
+		}
 		LiveBuffers.insert(Entry->DecGV);
 	};
 
@@ -1764,19 +2256,48 @@ bool StringEncryption::processConstantStringUse(Function *F) {
 		return false;
 	};
 
-	for (BasicBlock &BB : *F) {
-		LiveBuffers.clear();
-		Instruction *BlockInsertPoint = &*BB.getFirstInsertionPt();
-		for (Instruction &Inst : BB) {
-			if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
-				for (unsigned int i = 0; i < PHI->getNumIncomingValues(); ++i) {
-					Changed |= handleResolvedOperand(Inst, PHI->getIncomingValue(i),
-					                                 BlockInsertPoint);
+	BasicBlock *CurrentBB = nullptr;
+	for (Instruction *Original : OriginalInstructions) {
+		Instruction &Inst = *Original;
+		BasicBlock *BB = Inst.getParent();
+		if (BB != CurrentBB) {
+			LiveBuffers.clear();
+			CurrentBB = BB;
+		}
+		if (PHINode *PHI = dyn_cast<PHINode>(&Inst)) {
+			for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
+				Value *Carrier = PHI->getIncomingValue(i);
+				BasicBlock *Pred = PHI->getIncomingBlock(i);
+				Instruction *Term = Pred->getTerminator();
+				Instruction *EdgeInsertPoint = nullptr;
+				bool AtBlockStart = false;
+				// Direct record PHIs only; lowered GEPs and EH retain their existing handling.
+				if (auto *GV = dyn_cast<GlobalVariable>(Carrier);
+				    GV && isCsePhiEdgesEnabled() && resolveCSPEntryGlobal(GV) && !BB->isEHPad() && !Pred->isEHPad() &&
+				    (isa<BranchInst>(Term) || isa<SwitchInst>(Term))) {
+					if (Term->getNumSuccessors() == 1) {
+						EdgeInsertPoint = Term;
+					} else if (BB->getUniquePredecessor() == Pred) {
+						EdgeInsertPoint = &*BB->getFirstInsertionPt();
+						AtBlockStart = true;
+					} else if (BasicBlock *Edge = SplitCriticalEdge(Pred, BB,
+					               CriticalEdgeSplittingOptions().setMergeIdenticalEdges().setKeepOneInputPHIs())) {
+						EdgeInsertPoint = Edge->getTerminator();
+					}
 				}
-			} else {
-				for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
-					Changed |= handleResolvedOperand(Inst, *op, &Inst);
+				if (EdgeInsertPoint) {
+					// A guard at a predecessor tail must not suppress an earlier ordinary use.
+					auto &EdgeBuffers = PhiEdgeBuffers[{EdgeInsertPoint->getParent(), AtBlockStart}];
+					LiveBuffers.swap(EdgeBuffers);
+					Changed |= handleResolvedOperand(Inst, Carrier, EdgeInsertPoint);
+					LiveBuffers.swap(EdgeBuffers);
+				} else {
+					Changed |= handleResolvedOperand(Inst, Carrier, &*BB->getFirstInsertionPt());
 				}
+			}
+		} else {
+			for (User::op_iterator op = Inst.op_begin(); op != Inst.op_end(); ++op) {
+				Changed |= handleResolvedOperand(Inst, *op, &Inst);
 			}
 		}
 	}
@@ -1893,6 +2414,7 @@ StringEncryption::CSUser *StringEncryption::getPointedCSUser(GlobalVariable *GV)
 }
 
 bool StringEncryption::isValidToEncrypt(GlobalVariable *GV) {
+	if (GV->getSection() == ".text.ndkp.qseg.refs") return false;
 	if (GV->isConstant() && GV->hasInitializer()) {
 		StringRef Name = GV->getName();
 		if (Name.contains("gv_code_seg") || Name.contains("gv_data_seg") ||

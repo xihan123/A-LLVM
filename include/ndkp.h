@@ -22,6 +22,22 @@
 /* 字符串常量加密。标签 ndkp.string_encrypt 折叠为 +cse，需配合 -mllvm -irobf-cse。 */
 #define NDKP_STR_ENCRYPT NDKP_ANNOTATE("ndkp.string_encrypt")
 
+/* LLVM 21 CSE v1 函数内明文作用域。注解本身不改变生命周期；需显式开启
+ * -irobf-cse -irobf-cse-hardened -irobf-cse-scoped（Android arm64）。函数需原始
+ * nounwind 合同，指针不能逃逸；普通返回前清零并释放本次调用的独立只读映射。
+ * 不支持 VMP 业务函数、异常/非局部退出或 segmented-data；详见 CSE_HARDENED.md。 */
+#define NDKP_CSE_SCOPED NDKP_ANNOTATE("ndkp.cse_scoped")
+
+/* Hardened CSE 低频完整性检查点。需 -irobf-cse -irobf-cse-hardened。LLVM 21
+ * 非分段零 pool TU 复用同 SO 已认证的 CSE 模块，缺失则失败关闭；入口重算本
+ * SO 的 RX 摘要并认证缓存输入，不清除业务明文，不检查其他 SO。完整 APK
+ * 验签启用时零 pool 路径复查保留的文件快照；禁止内联，不用于信号处理器。 */
+#if defined(__clang__)
+#  define NDKP_CSE_RECHECK NDKP_ANNOTATE("ndkp.cse_recheck") __attribute__((noinline))
+#else
+#  define NDKP_CSE_RECHECK
+#endif
+
 /* 字符串加密的包名绑定（强化）。标签 ndkp.str_bind：模块内任一函数带此注解即
  * 等效开启 bind 模式——把运行期 /proc/self/cmdline 的哈希折进 pepper，使 .so 仅在
  * 目标 App 内解出正确明文（错包名 → 乱码，非分支、无可 patch 的检查）。bind 蕴含
@@ -41,7 +57,8 @@
 /* 代码完整性自校验（VMP 字节码）。标签 ndkp.selfcheck 为 opt-in 标记，实际由开关
  * -mllvm -irobf-selfcheck 控制（与其它注解一样，注解不替代开关）。自校验只对 VMP
  * 产出的每函数字节码 blob 生效，故须同时开启 -mllvm -irobf-vmp（无被虚拟化函数则
- * 自校验自动 no-op）。加载期比对字节码哈希，检测到篡改即终止进程。 */
+ * 自校验自动 no-op）。加载期比对字节码哈希，检测到篡改即终止进程。
+ * 可再加 -mllvm -irobf-selfcheck-entry，在每次 VM 入口复验当前函数的字节码。 */
 #define NDKP_SELFCHECK NDKP_ANNOTATE("ndkp.selfcheck")
 
 #endif /* NDKP_H */

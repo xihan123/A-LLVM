@@ -36,11 +36,13 @@ class PassRegistry;
 
 bool isIRObfuscationEnabled();
 bool isIRObfuscationDebugEnabled();
+bool isSelfCheckEntryEnabled();
 
 // VMP（-irobf-vmp）辅助开关读取，供 aVMP pass 使用。
 std::string getVMFunctionsList();
 bool isForceNoInlineEnabled();
 bool isVMProtectEnabled();
+bool isVMProtectStrictEnabled();
 
 // 字符串加密强化开关读取，供 StringEncryption pass 使用。
 // perkey：per-string 密钥由隐藏 pepper + 串 id 经 ChaCha8 派生，不再内联存储。
@@ -48,6 +50,8 @@ bool isVMProtectEnabled();
 //       bind 蕴含 perkey，期望包名由 -irobf-cse-bind-package 提供。
 bool isCsePerKeyEnabled();
 bool isCseHardenedEnabled();
+bool isCsePhiEdgesEnabled();
+bool isCseScopedEnabled();
 bool isCseBindEnabled();
 std::string getCseBindPackage();
 

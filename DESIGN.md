@@ -176,12 +176,22 @@ AArch64 后端 `-aarch64-obfuscate-*` 尚未实现。
 
 | 功能 | 发布前置条件 |
 | --- | --- |
-| 字符串 per-key / 包名绑定（`-irobf-cse-perkey` / `-irobf-cse-bind`） | 已实现（ChaCha8 派生密钥 + `/proc/self/cmdline` 包名折入 pepper）；host 往返 + IR 校验 + **真机 arm64-v8a 与 armeabi-v7a**（perkey 正确、bind 包名 happy-path 正确、错包名 fail-closed 乱码）均通过。历史测量体积开销 perkey +3.1KB / bind +3.8KB；当前解码一次性缓存并以原子状态发布，明文保留静态存储期；多进程 `:suffix` 私有子进程经 `:` 截断还原基础包名，真机验证正确解密（错包名仍 fail-closed）。本轮并发/生命周期修复已通过 Windows 与 arm64 设备回归，当前 p1 仍待 CI |
+| 字符串 per-key / 包名绑定（`-irobf-cse-perkey` / `-irobf-cse-bind`） | 已实现（ChaCha8 派生密钥 + `/proc/self/cmdline` 包名折入 pepper）；真机 arm64-v8a 与 armeabi-v7a 验证通过（细节见下文「实现记录」） |
 | 反分析探针（`-irobf-*detect`/`bandump`/`*maps`） | 已实现（注入 `main`）；待误报测试 + `.so` 场景改注入 `.init_array` |
-| 代码完整性自校验（`-irobf-selfcheck`） | 已实现（**VMP 字节码内部校验**）：只校验 VMP 产出的每函数字节码 blob（`gv_code_seg_<fn>`，编译期已知的常量字节、段 `.AProtect.data`）。Pass 编译期算出各 blob 的 FNV-1a64 并内嵌，注入 ELF 构造器（`ndkp_selfcheck_verify`，`llvm.global_ctors` 优先级 101）加载期 volatile 读重算比对，不符即调 `DetectUtils` 的 report/kill（`getpid`+`kill(SIGKILL)`+`brk`）终止（**主响应**）。**纵深防御层（现已真机验证生效）**：把哈希 XOR 累加折进 `vmp_shared_vm_function_key` 入口桩存——`store (realkey^expected_acc)^load(runtime_acc)`；篡改任一 blob 字节 → `runtime_acc≠expected_acc` → key 错 → VMP 解释器解出乱码 → 崩溃。**真正的密码学绑定、非分支门禁**（即便 kill 分支被 patch，篡改仍经此层破坏执行；真机实测中和 kill 后未篡改正确/篡改 rc=137）。此前误判为"惰性"是因 VMP 被 inline/fold 绕过、VM 根本没执行；`VMProtectPreparePass` 修复后本层生效。因 blob 是数据段纯常量、运行期只读不写 → **无需重定位归一化、无需链接后回填工具**。范围：只覆盖 VMP 字节码，不含解释器 `.text` 或非 VMP 代码 |
-| VMP（`-irobf-vmp`） | 已实现且**真机验证真正经解释器执行**。**关键修复（2026-07）**：VMP 在 OptimizerLast 运行，晚于 inliner/IPSCCP，导致被保护函数在到达 VM 桩前被内联/常量折叠掉、VM 桩沦为死代码（此前"~1.0× 原生"实为函数根本没走 VM）。新增 `VMProtectPreparePass`（PipelineStartEP 早期给目标打 `NoInline`+`llvm.compiler.used`，后者令 IPSCCP 停止参数追踪→调用点不被折叠）修复此绕过。**并修复 translator 的循环/PHI 前向引用 bug**（`basicblock_map` 用 `.insert()` 被 operator[] 污染的 0 卡住→分支全跳 BB0 死循环；PHI 回边 incoming 值未分配槽 `packValue` 报错；PHI bb_id 未回填）——改 `basicblock_map[bb]=` 覆盖 + PHI 值提前分配槽 + `phi_bb_map` 回填。真机 arm64-v8a：直线 64-bit、循环(LCG/FNV)、递归(fib)、内存(alloca/load/store/gep)、switch、VM→native 调用、float/double 全部 == 原生；旧"compute 挂死"已修。**性能**：真正解释后 hot 循环 ~10000× 原生（hot(1000) 54ms vs 0.005ms）——故仅虚拟化小型/关键函数；向量指令 translator 拒绝→安全回退原生。体积 +~1.8MB 解释器/模块；待各 ABI 解释器扩展 |
+| 代码完整性自校验（`-irobf-selfcheck`） | VMP 字节码内部校验：加载期以 volatile 读复算各 blob 的 FNV-1a64，失配时以裸 syscall 终止；运行期哈希累积值折入 VMP 入口密钥。p7 可加 `-irobf-selfcheck-entry`，在每次 VM 入口复验当前 blob 并折入实测哈希。入口用元数据标记定位，整数混淆后仍生效。FNV 不提供密码学认证，不覆盖解释器或其他机器码；本 SO 的代码复验另见 `NDKP_CSE_RECHECK`。可写数据和检查器本身仍可能被同进程攻击者改写。 |
+| VMP（`-irobf-vmp`） | 已实现，真机验证真正经解释器执行（关键修复与性能数据见下文「实现记录」） |
 | AArch64 后端混淆 | 独立补丁和机器码测试 |
 | macOS Host | runner、dmg 打包和签名处理 |
+
+### 实现记录
+
+字符串 per-key / 包名绑定：host 往返 + IR 校验 + 真机 arm64-v8a 与 armeabi-v7a（perkey 正确、bind 包名 happy-path 正确、错包名 fail-closed 乱码）均通过。历史测量体积开销 perkey +3.1KB / bind +3.8KB；当前解码一次性缓存并以原子状态发布，明文保留静态存储期。多进程 `:suffix` 私有子进程经 `:` 截断还原基础包名，真机验证正确解密（错包名仍 fail-closed）。并发/生命周期修复已通过 Windows 与 arm64 设备回归，当前 p1 仍待 CI。
+
+VMP（`-irobf-vmp`）：已实现且真机验证真正经解释器执行。关键修复（2026-07）：VMP 在 OptimizerLast 运行，晚于 inliner/IPSCCP，导致被保护函数在到达 VM 桩前被内联/常量折叠掉、VM 桩沦为死代码（此前"~1.0× 原生"实为函数根本没走 VM）。新增 `VMProtectPreparePass`（PipelineStartEP 早期给目标打 `NoInline`+`llvm.compiler.used`，后者令 IPSCCP 停止参数追踪→调用点不被折叠）修复此绕过。同时修复 translator 的循环/PHI 前向引用 bug（`basicblock_map` 用 `.insert()` 被 operator[] 污染的 0 卡住→分支全跳 BB0 死循环；PHI 回边 incoming 值未分配槽 `packValue` 报错；PHI bb_id 未回填），改 `basicblock_map[bb]=` 覆盖 + PHI 值提前分配槽 + `phi_bb_map` 回填。真机 arm64-v8a：直线 64-bit、循环(LCG/FNV)、递归(fib)、内存(alloca/load/store/gep)、switch、VM→native 调用、float/double 全部 == 原生；旧"compute 挂死"已修。性能：真正解释后 hot 循环 ~10000× 原生（hot(1000) 54ms vs 0.005ms）——故仅虚拟化小型/关键函数；向量指令 translator 拒绝→安全回退原生。体积 +~1.8MB 解释器/模块；待各 ABI 解释器扩展。
+
+LLVM 21 p20 增加标量二元运算融合：每个 VMP 函数在满足单使用者、同一基本块和无溢出语义标记的前提下，最多将一对相邻 `add`、`sub`、`mul`、`and`、`or`、`xor` 融合为一个私有 opcode，覆盖整数宽度 8/16/32/64。字节码按“目标槽位、第一条运算两个操作数、第二条运算的第三个操作数”布局；解释器私有 clone 在 opcode specialization 阶段内联两次运算并写回结果，随后清理桥接 helper。结果槽位复用 translator 已为 PHI/back-edge 预留的槽位，避免非拓扑块顺序造成重叠；融合边还复制 NOP continuation 的 PHI 语义并由 LLVM verifier 校验。当前实现每个函数最多一对融合，尚未覆盖多对融合、跨块语义融合或浮点/向量运算。融合减少一次 dispatch，但会增加私有 clone 的内联算术和 handler 代码；p20 已完成主机编链与 IR verifier 验证，设备性能和最终体积仍需在目标 ABI 上测量。
+
+与成熟顶级商业壳的差距仍在生产核心能力：多层、多对语义融合和更丰富的函数级 handler；VM state、字节码和密钥的分层运行期保护；覆盖解释器/机器码的完整性认证与远端或设备绑定；以及 AArch64 后端机器码级变换、反调试和反转储的组合防护。现有 CSE、证书绑定和 VMP 字节码自校验提供基础，但不能等同于商业壳的全链路运行期防护。
 
 函数级 SO 自加密只保留为实验项。开始实现前必须先验证：
 

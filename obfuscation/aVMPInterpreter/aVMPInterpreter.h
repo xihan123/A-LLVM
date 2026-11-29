@@ -61,7 +61,7 @@ extern uint64_t expected_bb_token;
 #define BINOP_XOR       30
 #define BINOP_FNEG      31
 
-// Cast opcodes (from LLVM Instruction.def)
+// Bytecode cast ordinals; the translator maps LLVM Instruction.def explicitly.
 #define CAST_TRUNC      0
 #define CAST_ZEXT       1
 #define CAST_SEXT       2
@@ -75,6 +75,7 @@ extern uint64_t expected_bb_token;
 #define CAST_INTTOPTR   10
 #define CAST_BITCAST    11
 #define CAST_ADDRSPACECAST 12
+#define CAST_TRUNC_I1   13
 
 // ICMP predicates (from LLVM Instruction.def)
 #define ICMP_EQ     32
@@ -150,6 +151,9 @@ extern void call_handler(uint64_t targetfunc_id);
 void vmp_resume_unwind(void *exc);
 void vm_interpreter();
 void data_seg_clear();
+uint64_t vmp_fusion_read_target(void);
+uint64_t vmp_fusion_read_value(void);
+void vmp_fusion_write_result(uint64_t offset, uint64_t value, uint32_t size);
 
 #ifdef __cplusplus
 }

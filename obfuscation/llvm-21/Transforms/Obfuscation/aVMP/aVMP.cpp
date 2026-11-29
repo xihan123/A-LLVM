@@ -7,15 +7,21 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/InlineCost.h"
 #include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/IR/ReplaceConstant.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Dominators.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalAlias.h"
 #include "llvm/IR/GlobalValue.h"
@@ -35,23 +41,28 @@
 #include "llvm/Linker/Linker.h"
 #include "llvm/Pass.h"
 #include "llvm/Transforms/Obfuscation/ObfuscationPassManager.h"
+#include "llvm/Transforms/Obfuscation/SegmentedData.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/ManagedStatic.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/PrettyStackTrace.h"
+#include "llvm/Support/RandomNumberGenerator.h"
 #include "llvm/Support/Signals.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/SystemUtils.h"
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/Local.h"
 #include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 #include "llvm/Transforms/Obfuscation/aVMP/aVMP.h"
 #include "llvm/Transforms/Obfuscation/aVMP/vm.h"
 #include "llvm/Transforms/Obfuscation/aVMP/aVMPCrypto.h"
 #include "llvm/Transforms/Obfuscation/aVMP/aVMPDispatcher.h"
+#include "llvm/Transforms/Obfuscation/aVMP/aVMPMemoryOps.h"
+#include "llvm/Transforms/Obfuscation/CryptoUtils.h"
 #include <assert.h>
 
 static uint64_t vmpSplitmix64NextLocal(uint64_t &State) {
@@ -82,6 +93,8 @@ uint8_t chacha20ByteAt(uint64_t FunctionKey, uint64_t PayloadSeed,
                        uint32_t PayloadIndex);
 
 #include <cstdint>
+#include <algorithm>
+#include <limits>
 #include <functional>
 #include <map>
 #include <set>
@@ -363,6 +376,43 @@ struct BlockAddressInfo {
     BlockAddress *BA;
 };
 
+struct VMPFusionSpec {
+    BinaryOperator *First = nullptr;
+    BinaryOperator *Second = nullptr;
+    uint8_t SemanticOpcode = 0;
+    unsigned FirstOpcode = 0;
+    unsigned SecondOpcode = 0;
+    unsigned Width = 0;
+    bool FirstIsLHS = false;
+    uint8_t HandlerVariant = 0;
+    uint8_t OperandLayout = 0;
+
+    ArrayRef<unsigned> fieldOrder() const {
+        static const unsigned Orders[2][4] = {{0, 1, 2, 3}, {1, 2, 3, 0}};
+        if (OperandLayout > 1)
+            report_fatal_error("VMP: invalid fusion operand layout");
+        return Orders[OperandLayout];
+    }
+};
+
+static bool isVMPFusionCarryOpcode(unsigned Opcode) {
+    return Opcode == Instruction::Add || Opcode == Instruction::Sub;
+}
+
+static bool isVMPFusionBinaryOpcode(unsigned Opcode) {
+    switch (Opcode) {
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::Mul:
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+        return true;
+    default:
+        return false;
+    }
+}
+
 /***
  * The main class that modify the callsite of vm-function.
  */
@@ -440,7 +490,7 @@ class GOVMTranslator {
         std::vector<std::tuple<int, BasicBlock *, int>> switch_map;  // (code_pos, target_bb, case_value)
 
         // collect global variable
-        std::map<GlobalVariable *, int> gv_value_map;
+        std::map<GlobalValue *, int> gv_value_map;
 
         // collect GEP results (保存 GEP 信息：全局变量和偏移量)
         std::map<int, GEPInfo> gep_info_map;  // key: data_seg 中的偏移量
@@ -452,12 +502,16 @@ class GOVMTranslator {
         // current offset in data_seg
         int curr_data_offset = 0;
 
+        SmallVector<VMPFusionSpec, 4> fusion_specs;
+
 
         virtual bool run ();
         virtual bool prescan_supported_ir();
         virtual bool is_supported_instruction(Instruction *ins);
+        virtual void selectFusionCandidates();
         virtual void rollback_created_ir();
         virtual void handle_inst(Instruction *);
+        virtual void handle_fused_binary(const VMPFusionSpec &);
         virtual void construct_gv();
 
         // create callinst_handler function, add instructions to callinst_handler and create ret basicblock to callinst_handler 
@@ -494,8 +548,11 @@ class GOVMTranslator {
         GlobalVariable *get_data_seg_addr() { return this->data_seg_addr; }
         GlobalVariable *get_code_seg_addr() { return this->code_seg_addr; }
         uint64_t get_vm_function_key() const { return this->vm_function_key; }
+        const uint8_t *get_opcode_dispatch_map() const { return opcode_dispatch_map; }
+        const bool *get_used_opcodes() const { return used_opcodes; }
         int get_data_seg_size() { return this->curr_data_offset; }
-        std::map<GlobalVariable *, int> *get_gv_value_map() { return &gv_value_map; }
+        ArrayRef<VMPFusionSpec> get_fusion_specs() const { return fusion_specs; }
+        std::map<GlobalValue *, int> *get_gv_value_map() { return &gv_value_map; }
         std::map<int, GEPInfo> *get_gep_info_map() { return &gep_info_map; }
         std::map<int, BlockAddressInfo> *get_blockaddress_info_map() { return &blockaddress_info_map; }
         std::map<Value *, int> *get_value_map() { return &value_map; }
@@ -564,6 +621,8 @@ class GOVMTranslator {
         uint64_t xorshift32_seed = 0;
         uint8_t opcode_encode_map[OP_TOTAL + 1] = {};
         uint8_t opcode_decode_map[OP_TOTAL + 1] = {};
+        uint8_t opcode_dispatch_map[OP_TOTAL + 1] = {};
+        bool used_opcodes[OP_TOTAL + 1] = {};
 
         /* encrypt vm_code */
         // mark seed for each basicblock
@@ -608,6 +667,22 @@ class GOVMTranslator {
                     opcode_encode_map[semantic] = static_cast<uint8_t>(ordinal);
                 }
             }
+
+            // Keep wire ordinals independent of the recoverable payload key.
+            // Sattolo's cycle changes every semantic; its inverse lives in dispatch edges.
+            CryptoUtils RandomEngine;
+            // CryptoUtils defaults to a time-based seed on Windows.
+            uint8_t OpcodeSeed[16];
+            if (getRandomBytes(OpcodeSeed, sizeof(OpcodeSeed)))
+                report_fatal_error("VMP: cannot obtain private opcode randomness");
+            RandomEngine.prng_seed(toHex(ArrayRef<uint8_t>(OpcodeSeed)));
+            for (unsigned i = OP_TOTAL; i > 1; --i) {
+                unsigned j = RandomEngine.get_range(i - 1) + 1;
+                std::swap(opcode_encode_map[i], opcode_encode_map[j]);
+            }
+            for (unsigned semantic = 1; semantic <= OP_TOTAL; ++semantic)
+                opcode_dispatch_map[semantic] =
+                    opcode_decode_map[opcode_encode_map[semantic]];
 
             if (isIRObfuscationDebugEnabled()) {
                 errs() << "[VMP_VARIANT] function=" << F->getName()
@@ -704,6 +779,8 @@ class GOVMTranslator {
 
         // pack one byte opcode
         std::vector<uint8_t> pack_op(uint8_t op){
+            if (op <= OP_TOTAL)
+                used_opcodes[op] = true;
             uint8_t ordinal = op;
             if (op > 0 && op <= OP_TOTAL) {
                 ordinal = opcode_encode_map[op] ? opcode_encode_map[op] : op;
@@ -901,36 +978,12 @@ class GOVMTranslator {
             else{
                 // if value not in map
                 if (value_map->find(value) == value_map->end()) {
-                    // check value is not a GlobalVariable
-                    if (GlobalVariable *gv = dyn_cast<GlobalVariable>(value)) {
-                        // is a GlobalVariable and not in value_map
-                        // put it into value_map
+                    // Variables, functions and aliases all need real address slots.
+                    if (GlobalValue *gv = dyn_cast<GlobalValue>(value)) {
                         insert_to_value_map(value_map, value, curr_data_offset);
-
-                        // also put it into gv_value_map
-                        gv_value_map.insert(pair<GlobalVariable *, int>(gv, curr_data_offset));
-
+                        gv_value_map.insert({gv, curr_data_offset});
                         int res_size = pointer_size;
                         curr_data_offset += res_size;
-                    }
-                    // Handle Function* (like std::endl) - function pointer constants
-                    else if (Function *func = dyn_cast<Function>(value)) {
-                        // Function pointer - pack as 0 (placeholder)
-                        // The actual function address will be resolved at runtime
-                        packed = pack(0, pointer_size);
-                        packType[1] = 0;
-                        res.insert(res.end(), packType.begin(), packType.end());
-                        res.insert(res.end(), packed.begin(), packed.end());
-                        return res;
-                    }
-                    // Handle other GlobalValue types (like GlobalAlias)
-                    else if (GlobalValue *gv = dyn_cast<GlobalValue>(value)) {
-                        // Other global value - pack as 0 (placeholder)
-                        packed = pack(0, pointer_size);
-                        packType[1] = 0;
-                        res.insert(res.end(), packType.begin(), packType.end());
-                        res.insert(res.end(), packed.begin(), packed.end());
-                        return res;
                     }
                     else {
                         if (isIRObfuscationDebugEnabled()) {
@@ -995,28 +1048,20 @@ void GOVMTranslator::construct_gv() {
                                                     /*Name=*/"gv_code_seg_"+F->getName());
     // 设置段名为 .AProtect.data
     gv_code_seg->setSection(".AProtect.data");
+    if (isSegmentedDataEnabled()) {
+      GlobalVariable *Ref = stageSegment(*Mod, F->getName(), 1, vm_code);
+      gv_code_seg->setMetadata("ndkp.qseg", MDNode::get(Mod->getContext(), ValueAsMetadata::get(Ref)));
+    }
     
 
 
-    // construct data global array
-    std::vector<uint8_t> data_seg_vector(curr_data_offset);
-    // std::vector<uint8_t> data_seg_vector(VM_DATA_SEG_SIZE);
-    ArrayRef<uint8_t> data_seg_arrayref(data_seg_vector);
-    Constant * data_seg_init = ConstantDataArray::get(Mod->getContext(), data_seg_arrayref);
-    ArrayType * data_seg_type = ArrayType::get(IntegerType::get(Mod->getContext(), 8), curr_data_offset);
-    // ArrayType * data_seg_type = ArrayType::get(IntegerType::get(Mod->getContext(), 8), VM_DATA_SEG_SIZE);
-    // global
+    // Each invocation owns its storage. TLS only selects the active frame for
+    // native call handlers; recursive calls must not overwrite caller objects.
+    auto *framePtrTy = PointerType::get(Mod->getContext(), 0);
     gv_data_seg = new GlobalVariable(
-                                                    /*Module=*/*Mod,
-                                                    /*Type=*/data_seg_type,
-                                                    /*isConstant=*/false,
-                                                    /*Linkage=*/GlobalValue::InternalLinkage,
-                                                    /*Initializer=*/data_seg_init, // has initializer, specified
-                                                                                    // below
-                                                    /*Name=*/"gv_data_seg_"+F->getName());
-    // Values outlive an interpreter call for recursion, but never cross threads.
+        *Mod, framePtrTy, false, GlobalValue::InternalLinkage,
+        ConstantPointerNull::get(framePtrTy), "gv_data_seg_" + F->getName());
     gv_data_seg->setThreadLocalMode(GlobalVariable::GeneralDynamicTLSModel);
-    gv_data_seg->setAlignment(Align(16));
 
 
     ip = getOrCreateSharedGV(Mod, Type::getInt32Ty(Mod->getContext()),
@@ -1098,7 +1143,9 @@ void GOVMTranslator::setup_callinst_handler() {
     this->callinst_handler_curr_idx = 0;
 
     this->callinst_handler = func;
-    this->callinst_handler_conBBL = entryBB;  // 使用entryBB作为conBBL
+    BasicBlock *defaultBB = BasicBlock::Create(func->getContext(), "unknownCall", func);
+    IRBentryBB.CreateSwitch(target_id_value, defaultBB);
+    this->callinst_handler_conBBL = defaultBB;
 
     this->targetfunc_id = target_id_value;
     
@@ -1148,7 +1195,11 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         return;
     }
     
-    IRBuilder<> IRBcon(this->callinst_handler_conBBL);
+    // Decode arguments only for the selected call site, never for other frames.
+    BasicBlock *callFunction = BasicBlock::Create(Mod->getContext(), "callFunction_" + to_string(this->callinst_handler_curr_idx), this->callinst_handler);
+    IRBuilder<> IRBcon(callFunction);
+    Value *dataFrame = IRBcon.CreateLoad(gv_data_seg->getValueType(),
+                                        gv_data_seg, "vm_caller_frame");
     Function *directCallee = inst->isIndirectCall() ? nullptr : inst->getCalledFunction();
     std::string tracedCallName;
     if (directCallee && directCallee->hasName()) {
@@ -1227,8 +1278,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
     // firstly,  we need to unpack function args
     // errs() << "[handle_callinst] Unpacking args, arg_size=" << inst->arg_size() << "\n";
     std::vector<Value *> target_func_args;
-    unsigned sret_result_offset = 0;
-    uint64_t sret_result_size = 0;
     
     for (unsigned idx = 0; idx < inst->arg_size(); idx++){
         // errs() << "[handle_callinst] Processing arg " << idx << "\n";
@@ -1306,9 +1355,8 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
                     // 全局变量的 GEP：从 gv_value_map 中查找偏移量
                     if (gv_value_map.find(GV) != gv_value_map.end()) {
                         unsigned curroffset = gv_value_map[GV];
-                        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
                         Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), curroffset);
-                        Value * gepinst = IRBcon.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+                        Value * gepinst = IRBcon.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
                         Value * ptr_addr = IRBcon.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
                         Value * actual_ptr = IRBcon.CreateLoad(PointerType::get(Mod->getContext(), 0), ptr_addr);
                         target_func_args.push_back(actual_ptr);
@@ -1324,9 +1372,8 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
                 // 全局变量：从 gv_value_map 中查找偏移量
                 if (gv_value_map.find(GV) != gv_value_map.end()) {
                     unsigned curroffset = gv_value_map[GV];
-                    ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
                     Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), curroffset);
-                    Value * gepinst = IRBcon.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+                    Value * gepinst = IRBcon.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
                     Value * ptr_addr = IRBcon.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
                     Value * actual_ptr = IRBcon.CreateLoad(PointerType::get(Mod->getContext(), 0), ptr_addr);
                     target_func_args.push_back(actual_ptr);
@@ -1342,29 +1389,9 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         }
         // errs() << "[handle_callinst] Arg " << idx << " found in value_map\n";
         unsigned curroffset = value_map[currarg];
-        if (inst->paramHasAttr(idx, Attribute::StructRet)) {
-            if (Type *sretType = inst->getParamStructRetType(idx)) {
-                if (sretType->isSized()) {
-                    int sretAreaOffset = resolveAllocaAreaOffset(currarg);
-                    sret_result_offset = sretAreaOffset >= 0 ? static_cast<unsigned>(sretAreaOffset) : curroffset;
-                    sret_result_size = modDataLayout->getTypeAllocSize(sretType);
-                    if (isIRObfuscationDebugEnabled()) {
-                        errs() << "[handle_callinst] Detected sret arg " << idx
-                               << " at data_seg[" << sret_result_offset
-                               << "] size=" << sret_result_size << "\n";
-                        errs() << "[handle_callinst][" << tracedCallName << "] sret arg " << idx
-                               << " result_offset=" << sret_result_offset
-                               << " result_size=" << sret_result_size
-                               << " currarg=" << *currarg << "\n";
-                    }
-                }
-            }
-        }
-
         // construct load
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
         Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), curroffset);
-        Value * gepinst = IRBcon.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+        Value * gepinst = IRBcon.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
 
         // LLVM 中的引用参数最终也表现为指针实参，而 data_seg 为指针 SSA 值保存的是
         // “指针值本身”，不是对象内容。这里统一从 data_seg 槽位中取出实际指针，
@@ -1406,7 +1433,7 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
 
             if (aggregateAreaOffset >= 0) {
                 Value *areaOffsetValue = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), aggregateAreaOffset);
-                Value *areaGep = IRBcon.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, areaOffsetValue}, "");
+                Value *areaGep = IRBcon.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, areaOffsetValue);
                 Value *direct_obj_addr = IRBcon.CreatePointerCast(areaGep, PointerType::get(Mod->getContext(), 0));
                 target_func_args.push_back(direct_obj_addr);
             } else {
@@ -1449,7 +1476,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
 
     // errs() << "[handle_callinst] Args done, creating callFunction BB\n";
     // secondly, we create a new basic block to construct callinst
-    BasicBlock *callFunction = BasicBlock::Create(Mod->getContext(), "callFunction_" + to_string(this->callinst_handler_curr_idx), this->callinst_handler);
     IRBuilder<> IRBcallFunction(callFunction);
     
     // DEBUG: 添加调试输出
@@ -1465,17 +1491,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         }
     }
 
-    Function *memcpy_func = Intrinsic::getOrInsertDeclaration(Mod, Intrinsic::memcpy, {PointerType::get(Mod->getContext(), 0), PointerType::get(Mod->getContext(), 0), Type::getInt64Ty(Mod->getContext())});
-    Function *malloc_func = Mod->getFunction("malloc");
-    if (!malloc_func) {
-        FunctionType *malloc_type = FunctionType::get(PointerType::get(Mod->getContext(), 0), {Type::getInt64Ty(Mod->getContext())}, false);
-        malloc_func = Function::Create(malloc_type, Function::ExternalLinkage, "malloc", Mod);
-    }
-    Function *free_func = Mod->getFunction("free");
-    if (!free_func) {
-        FunctionType *free_type = FunctionType::get(Type::getVoidTy(Mod->getContext()), {PointerType::get(Mod->getContext(), 0)}, false);
-        free_func = Function::Create(free_type, Function::ExternalLinkage, "free", Mod);
-    }
     Function *printf_func = Mod->getFunction("printf");
     if (!printf_func) {
         FunctionType *printf_type = FunctionType::get(
@@ -1485,20 +1500,7 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         printf_func = Function::Create(printf_type, Function::ExternalLinkage, "printf", Mod);
     }
     
-    // 获取 data_seg 实际大小（从 gv_data_seg 的类型中获取）
-    // gv_data_seg 是 [N x i8] 类型的数组
-    Type *data_seg_type = gv_data_seg->getValueType();
-    uint64_t data_seg_size = 5000;  // 默认值
-    if (ArrayType *arr_type = dyn_cast<ArrayType>(data_seg_type)) {
-        data_seg_size = arr_type->getNumElements();
-    }
-    
-    // errs() << "[handle_callinst] Checking call type\n";
     Value *resultValue = nullptr;
-    Value *saved_data_seg = nullptr;
-    Value *saved_sret_result = nullptr;
-    Value *alloc_size = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), data_seg_size);
-    bool should_restore_caller_data_seg = false;
     bool isInvokeCall = isa<InvokeInst>(inst);
     IRBuilder<> *resultBuilder = &IRBcallFunction;
     std::unique_ptr<IRBuilder<>> invokeNormalBuilder;
@@ -1507,22 +1509,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         B.CreateStore(ConstantInt::get(Type::getInt8Ty(Mod->getContext()), 0), exception_thrown);
         B.CreateStore(ConstantPointerNull::get(PointerType::get(Mod->getContext(), 0)), exception_ptr_global);
         B.CreateStore(ConstantInt::get(Type::getInt32Ty(Mod->getContext()), 0), exception_selector_global);
-    };
-
-    auto restoreCallerSnapshot = [&](IRBuilder<> &B) {
-        if (!should_restore_caller_data_seg || !saved_data_seg) {
-            return;
-        }
-        Value *src_restore = B.CreatePointerCast(saved_data_seg, PointerType::get(Mod->getContext(), 0));
-        Value *dest_restore = B.CreatePointerCast(gv_data_seg, PointerType::get(Mod->getContext(), 0));
-        B.CreateCall(memcpy_func, {dest_restore, src_restore, alloc_size,
-                                   ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-    };
-
-    auto freeCallerSnapshot = [&](IRBuilder<> &B) {
-        if (should_restore_caller_data_seg && saved_data_seg) {
-            B.CreateCall(free_func, {saved_data_seg});
-        }
     };
 
     auto copyOriginalCallABI = [&](CallBase *newCall) {
@@ -1598,9 +1584,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         Value *excObj = IRBunwind.CreateExtractValue(newLandingPad, 0);
         Value *excSel = IRBunwind.CreateExtractValue(newLandingPad, 1);
 
-        restoreCallerSnapshot(IRBunwind);
-        freeCallerSnapshot(IRBunwind);
-
         IRBunwind.CreateStore(ConstantInt::get(Type::getInt8Ty(Mod->getContext()), 1), exception_thrown);
         IRBunwind.CreateStore(excObj, exception_ptr_global);
         IRBunwind.CreateStore(excSel, exception_selector_global);
@@ -1648,22 +1631,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
             }
         }
 
-            // 只有真正会进入另一套 VM 上下文的 VMP callee，才需要恢复 caller data_seg。
-            // 普通本地 helper（如析构/构造/通过指针修改 caller 内存的函数）必须保留写入结果。
-            bool calleeUsesVmWrapper = !is_stdlib &&
-                isVMProtectTarget(callee);
-            should_restore_caller_data_seg = calleeUsesVmWrapper;
-
-            if (should_restore_caller_data_seg) {
-                saved_data_seg = IRBcallFunction.CreateCall(malloc_func, {alloc_size});
-                Value *dest_save = IRBcallFunction.CreatePointerCast(saved_data_seg, PointerType::get(Mod->getContext(), 0));
-                Value *src_save = IRBcallFunction.CreatePointerCast(gv_data_seg, PointerType::get(Mod->getContext(), 0));
-                IRBcallFunction.CreateCall(memcpy_func, {dest_save, src_save, alloc_size, ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-            } else if (isIRObfuscationDebugEnabled()) {
-                errs() << "[handle_callinst] Keeping current data_seg writes for callee: "
-                       << callee->getName() << "\n";
-            }
-            
             if (is_stdlib) {
                 // 标准库函数，直接调用；对 InvokeInst 需要保留 unwind 语义
                 if (isIRObfuscationDebugEnabled() &&
@@ -1695,12 +1662,6 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
     }
     else {
         // indirect call (or direct call with null callee treated as indirect)
-        should_restore_caller_data_seg = true;
-        saved_data_seg = IRBcallFunction.CreateCall(malloc_func, {alloc_size});
-        Value *dest_save = IRBcallFunction.CreatePointerCast(saved_data_seg, PointerType::get(Mod->getContext(), 0));
-        Value *src_save = IRBcallFunction.CreatePointerCast(gv_data_seg, PointerType::get(Mod->getContext(), 0));
-        IRBcallFunction.CreateCall(memcpy_func, {dest_save, src_save, alloc_size, ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-
         if (!calledValue) {
             calledValue = inst->getCalledOperand();
         }
@@ -1714,9 +1675,8 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
             unsigned called_value_offset = value_map[calledValue];
 
             // load value from gv_data_seg
-            ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
             Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), called_value_offset);
-            Value * gepinst = IRBcallFunction.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+            Value * gepinst = IRBcallFunction.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
 
             // convert gep from i8* to value->getType() *
             Value * ptr = IRBcallFunction.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
@@ -1732,71 +1692,9 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
         }
     }
 
-    // Store result and create return
-    // 问题：data_seg[0..callee_return_size-1] 存储被调用函数的返回值
-    // 恢复 data_seg 时，应该跳过这个空间，保留被调用函数的返回值
-
-    // 1. 保存返回值到临时变量
-    // 重要：返回值在 resultValue 中（寄存器），不在 data_seg[0] 中
-    Value *saved_result = nullptr;
-    if (inst->getType() != Type::getVoidTy(this->Mod->getContext())) {
-        // 使用 wrapper 函数的返回值（resultValue），而不是从 data_seg[0] 读取
-        saved_result = resultValue;
-
-        // DEBUG: 添加调试输出
-        if (isIRObfuscationDebugEnabled()) {
-            errs() << "[handle_callinst] saved_result from function return (not from data_seg[0])\n";
-            if (saved_result) {
-                errs() << "[handle_callinst] saved_result type: " << *saved_result->getType() << "\n";
-            }
-        }
-    }
-
-    // 2. 对于 sret（如按值返回 std::string）先保存返回对象，再恢复调用者 data_seg。
-    if (should_restore_caller_data_seg && sret_result_size > 0) {
-        Value *sret_alloc_size = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), sret_result_size);
-        saved_sret_result = resultBuilder->CreateCall(malloc_func, {sret_alloc_size});
-
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
-        Value *sret_offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), sret_result_offset);
-        Value *sret_gep = resultBuilder->CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, sret_offset_value}, "");
-        Value *sret_src = resultBuilder->CreatePointerCast(sret_gep, PointerType::get(Mod->getContext(), 0));
-        Value *sret_dst = resultBuilder->CreatePointerCast(saved_sret_result, PointerType::get(Mod->getContext(), 0));
-        resultBuilder->CreateCall(memcpy_func, {sret_dst, sret_src, sret_alloc_size, ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-    }
-
-    // 3. 完整恢复调用者 data_seg。
-    // 返回值已经保存在 saved_result 中，恢复整个快照不会丢失返回值，
-    // 但可以避免前缀区域（通常正好是参数/局部变量）被嵌套调用污染。
-    if (should_restore_caller_data_seg) {
-        Value *src_restore = resultBuilder->CreatePointerCast(saved_data_seg, PointerType::get(Mod->getContext(), 0));
-        Value *dest_restore = resultBuilder->CreatePointerCast(gv_data_seg, PointerType::get(Mod->getContext(), 0));
-        if (isIRObfuscationDebugEnabled()) {
-            errs() << "[handle_callinst] Restoring full data_seg[0.." << data_seg_size << ")\n";
-        }
-        resultBuilder->CreateCall(memcpy_func, {dest_restore, src_restore, alloc_size, ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-    }
-    
-    // 4. 把 sret 返回对象写回恢复后的 caller data_seg。
-    if (should_restore_caller_data_seg && saved_sret_result != nullptr && sret_result_size > 0) {
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
-        Value *sret_offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), sret_result_offset);
-        Value *sret_gep = resultBuilder->CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, sret_offset_value}, "");
-        Value *sret_dst = resultBuilder->CreatePointerCast(sret_gep, PointerType::get(Mod->getContext(), 0));
-        Value *sret_src = resultBuilder->CreatePointerCast(saved_sret_result, PointerType::get(Mod->getContext(), 0));
-        Value *sret_alloc_size = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), sret_result_size);
-        resultBuilder->CreateCall(memcpy_func, {sret_dst, sret_src, sret_alloc_size, ConstantInt::get(Type::getInt1Ty(Mod->getContext()), 0)});
-    }
-
-    // 5. 释放堆内存
-    if (should_restore_caller_data_seg) {
-        resultBuilder->CreateCall(free_func, {saved_data_seg});
-    }
-    if (saved_sret_result != nullptr) {
-        resultBuilder->CreateCall(free_func, {saved_sret_result});
-    }
-    
-    // 6. 存储返回值到正确位置
+    // Pointer and sret writes already target live caller storage. Only the
+    // register return value needs a slot; never restore an old byte snapshot.
+    Value *saved_result = inst->getType()->isVoidTy() ? nullptr : resultValue;
     if (saved_result != nullptr) {
         if (value_map.find(inst) == value_map.end()) {
             // errs() << "[VMP] ERROR: call result not found in value_map: " << *inst << "\n";
@@ -1809,9 +1707,8 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
             }
 
             // 存储到 data_seg[result_offset]
-            ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
             Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), result_value_offset);
-            Value * gepinst = resultBuilder->CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+            Value * gepinst = resultBuilder->CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
             Value * ptr = resultBuilder->CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
             resultBuilder->CreateStore(saved_result, ptr);
         }
@@ -1821,13 +1718,8 @@ void GOVMTranslator::handle_callinst(CallBase *inst, long long curr_func_id) {
     resultBuilder->CreateRetVoid();
     
 
-    // compare and jmp
-    BasicBlock *falseconBBL = BasicBlock::Create(Mod->getContext(), "falseconBBL", this->callinst_handler);
-
-    Value *currfunc_id = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), curr_func_id);
-    Value *condition = IRBcon.CreateICmpEQ(this->targetfunc_id, currfunc_id);
-    IRBcon.CreateCondBr(condition, callFunction, falseconBBL);
-    this->callinst_handler_conBBL = falseconBBL;
+    auto *dispatch = cast<SwitchInst>(this->callinst_handler_entryBB->getTerminator());
+    dispatch->addCase(ConstantInt::get(Type::getInt64Ty(Mod->getContext()), curr_func_id), callFunction);
 
 }
 
@@ -1841,6 +1733,15 @@ static bool vmpTypeIsUnsupported(Type *Ty) {
         return false;
     if (Ty->isVectorTy() || Ty->isTokenTy())  // isVectorTy 涵盖 Fixed 与 Scalable
         return true;
+    if (isVMProtectStrictEnabled()) {
+        if (auto *Integer = dyn_cast<IntegerType>(Ty)) {
+            unsigned Bits = Integer->getBitWidth();
+            if (Bits != 1 && Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64)
+                return true;
+        }
+        if (Ty->isFloatingPointTy() && !Ty->isFloatTy() && !Ty->isDoubleTy())
+            return true;
+    }
     return false;
 }
 
@@ -1902,6 +1803,59 @@ bool GOVMTranslator::prescan_supported_ir() {
         return false;
     }
 
+    auto rejectMemoryIR = [&](Instruction &I, StringRef Reason) {
+        errs() << "[VMP Warning] Function '" << F->getName() << "': " << Reason << "\n";
+        errs() << "[VMP Warning]   " << I << "\n";
+        errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
+    };
+    // shortcut: cap the conservative frame bound at 1 MiB until the encoder
+    // uses checked offsets; this also leaves ample headroom for its int cursor.
+    constexpr uint64_t MaxFrameSize = 1ULL << 20;
+    uint64_t allocaCursor = 0;
+    auto addFrameSize = [&](Type *Ty) {
+        if (!Ty->isSized())
+            return false;
+        TypeSize Size = modDataLayout->getTypeAllocSize(Ty);
+        if (Size.isScalable() || Size.getFixedValue() >
+                                     MaxFrameSize - allocaCursor)
+            return false;
+        allocaCursor += Size.getFixedValue();
+        return true;
+    };
+    if (!F->getReturnType()->isVoidTy() && !addFrameSize(F->getReturnType())) {
+        errs() << "[VMP Warning] Function '" << F->getName()
+               << "': return slot exceeds the conservative VM frame limit (1 MiB); skipping VMP.\n";
+        return false;
+    }
+    for (Argument &Arg : F->args()) {
+        if (!addFrameSize(Arg.getType())) {
+            errs() << "[VMP Warning] Function '" << F->getName()
+                   << "': argument slots exceed the conservative VM frame limit (1 MiB); skipping VMP.\n";
+            return false;
+        }
+    }
+    allocaCursor = std::max<uint64_t>(allocaCursor, 16);
+    if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - (pointer_size - 1)) {
+        errs() << "[VMP Warning] Function '" << F->getName()
+               << "': initial VM frame alignment overflows the VM frame offset range; skipping VMP.\n";
+        return false;
+    }
+    allocaCursor = (allocaCursor + pointer_size - 1) / pointer_size * pointer_size;
+    bool allocaOffsetKnown = true;
+    uint64_t frameUpperBound = allocaCursor;
+    auto addFrameBound = [&](uint64_t Size) {
+        if (Size > MaxFrameSize - frameUpperBound)
+            return false;
+        frameUpperBound += Size;
+        return true;
+    };
+    auto addTypeBound = [&](Type *Ty) {
+        if (!Ty->isSized())
+            return false;
+        TypeSize Size = modDataLayout->getTypeAllocSize(Ty);
+        return !Size.isScalable() && addFrameBound(Size.getFixedValue());
+    };
+
     for (BasicBlock &BB : *F) {
         if (bb_count >= MAX_BASIC_BLOCKS) {
             errs() << "[VMP Warning] Function '" << F->getName()
@@ -1917,6 +1871,142 @@ bool GOVMTranslator::prescan_supported_ir() {
                 return false;
             }
             total_instructions++;
+
+            // Keep the upper bound separate from the exact alloca-prefix cursor.
+            if (!I.getType()->isVoidTy() && !addTypeBound(I.getType())) {
+                rejectMemoryIR(I, "instruction result exceeds the conservative VM frame limit (1 MiB)");
+                return false;
+            }
+            SmallVector<Value *, 16> PendingOperands;
+            for (Value *Operand : I.operands())
+                PendingOperands.push_back(Operand);
+            while (!PendingOperands.empty()) {
+                Value *Operand = PendingOperands.pop_back_val();
+                if (Operand->getType()->isSized() && !addTypeBound(Operand->getType())) {
+                    rejectMemoryIR(I, "operand slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                // Covers lazy globals/GEPs, call-address and PHI-forward slots,
+                // including operands of directly lowered constant expressions.
+                if (!addFrameBound(4 * pointer_size)) {
+                    rejectMemoryIR(I, "potential auxiliary slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                if (auto *CE = dyn_cast<ConstantExpr>(Operand))
+                    for (Value *Nested : CE->operands())
+                        PendingOperands.push_back(Nested);
+            }
+
+            if (auto *AI = dyn_cast<AllocaInst>(&I)) {
+                auto *Count = dyn_cast<ConstantInt>(AI->getArraySize());
+                if (!Count || !Count->isOne()) {
+                    rejectMemoryIR(I, "alloca requires a constant allocation count of exactly one");
+                    return false;
+                }
+                if (AI->getParent() != &F->getEntryBlock()) {
+                    rejectMemoryIR(I, "alloca outside the entry block may execute repeatedly");
+                    return false;
+                }
+                if (AI->getAddressSpace() != 0) {
+                    rejectMemoryIR(I, "alloca in a nonzero address space is unsupported by the VM frame");
+                    return false;
+                }
+                if (AI->isUsedWithInAlloca() || AI->isSwiftError()) {
+                    rejectMemoryIR(I, "inalloca and swifterror allocation semantics are unsupported by the VM frame");
+                    return false;
+                }
+                if (!allocaOffsetKnown) {
+                    rejectMemoryIR(I, "cannot prove the encoded frame offset after preceding value or call slots");
+                    return false;
+                }
+                if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - pointer_size) {
+                    rejectMemoryIR(I, "alloca pointer slot overflows the VM frame offset range");
+                    return false;
+                }
+                uint64_t ObjectOffset = allocaCursor + pointer_size;
+                TypeSize ObjectSize = modDataLayout->getTypeAllocSize(AI->getAllocatedType());
+                if (ObjectSize.isScalable() || ObjectSize.getFixedValue() >
+                        static_cast<uint64_t>(std::numeric_limits<int>::max()) - ObjectOffset) {
+                    rejectMemoryIR(I, "alloca object size overflows the VM frame offset range");
+                    return false;
+                }
+                if (!addFrameBound(ObjectSize.getFixedValue() + pointer_size - 1)) {
+                    rejectMemoryIR(I, "alloca and subsequent frame slots exceed the conservative VM frame limit (1 MiB)");
+                    return false;
+                }
+                // The wrapper guarantees 16-byte alignment, not alignment of every object.
+                uint64_t RequiredAlignment = std::max<uint64_t>(
+                    AI->getAlign().value(), modDataLayout->getABITypeAlign(AI->getAllocatedType()).value());
+                if (RequiredAlignment > 16 || ObjectOffset % RequiredAlignment != 0) {
+                    rejectMemoryIR(I, "encoded alloca frame offset does not satisfy the requested alignment");
+                    return false;
+                }
+                allocaCursor = ObjectOffset + ObjectSize.getFixedValue();
+                if (allocaCursor > static_cast<uint64_t>(std::numeric_limits<int>::max()) - (pointer_size - 1)) {
+                    rejectMemoryIR(I, "alloca end alignment overflows the VM frame offset range");
+                    return false;
+                }
+                allocaCursor = (allocaCursor + pointer_size - 1) / pointer_size * pointer_size;
+            } else if (!I.getType()->isVoidTy()) {
+                allocaOffsetKnown = false;
+            } else {
+                // shortcut: only the exact alloca prefix (and slot-free stores/debug
+                // intrinsics) is modeled; extend alongside the encoder if needed.
+                bool SlotFree = isa<StoreInst>(&I);
+                if (auto *II = dyn_cast<IntrinsicInst>(&I)) {
+                    Intrinsic::ID ID = II->getIntrinsicID();
+                    SlotFree = ID == Intrinsic::lifetime_start || ID == Intrinsic::lifetime_end ||
+                               ID == Intrinsic::dbg_declare || ID == Intrinsic::dbg_value ||
+                               ID == Intrinsic::dbg_assign;
+                }
+                for (Value *Op : I.operands()) {
+                    if (isa<ConstantExpr>(Op))
+                        SlotFree = false;
+                    if (isa<StoreInst>(&I) && !isa<ConstantData>(Op) &&
+                        !isa<Argument>(Op) && !isa<AllocaInst>(Op))
+                        SlotFree = false;
+                }
+                allocaOffsetKnown &= SlotFree;
+            }
+            if (auto *LI = dyn_cast<LoadInst>(&I)) {
+                if (LI->isVolatile() || LI->isAtomic()) {
+                    rejectMemoryIR(I, "volatile and atomic loads are not represented by VM load semantics");
+                    return false;
+                }
+                if (LI->getPointerAddressSpace() != 0) {
+                    rejectMemoryIR(I, "load from a nonzero address space is unsupported by the VM");
+                    return false;
+                }
+            }
+            if (auto *SI = dyn_cast<StoreInst>(&I)) {
+                if (SI->isVolatile() || SI->isAtomic()) {
+                    rejectMemoryIR(I, "volatile and atomic stores are not represented by VM store semantics");
+                    return false;
+                }
+                if (SI->getPointerAddressSpace() != 0) {
+                    rejectMemoryIR(I, "store to a nonzero address space is unsupported by the VM");
+                    return false;
+                }
+            }
+            if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I)) {
+                rejectMemoryIR(I, "atomic operation rejected: VM atomic ordering, sync scope, alignment, and operation coverage are not proven equivalent");
+                return false;
+            }
+            if (auto *FI = dyn_cast<FenceInst>(&I)) {
+                if (FI->getSyncScopeID() != SyncScope::System &&
+                    FI->getSyncScopeID() != SyncScope::SingleThread) {
+                    rejectMemoryIR(I, "fence with a custom sync scope is not proven equivalent to the VM system fence");
+                    return false;
+                }
+                AtomicOrdering Order = FI->getOrdering();
+                if (Order != AtomicOrdering::Acquire && Order != AtomicOrdering::Release &&
+                    Order != AtomicOrdering::AcquireRelease &&
+                    Order != AtomicOrdering::SequentiallyConsistent) {
+                    rejectMemoryIR(I, "fence ordering must be acquire, release, acq_rel, or seq_cst");
+                    return false;
+                }
+                // The runtime's system seq_cst fence strengthens either built-in scope.
+            }
 
             // EH 指令（含 funclet 变体）→ 拒绝该函数（见上，切片期不做 EH 虚拟化）。
             if (isa<InvokeInst>(&I) || isa<LandingPadInst>(&I) || isa<ResumeInst>(&I) ||
@@ -1985,6 +2075,113 @@ void GOVMTranslator::rollback_created_ir() {
         gv_data_seg->eraseFromParent();
         gv_data_seg = nullptr;
     }
+}
+
+void GOVMTranslator::selectFusionCandidates() {
+    fusion_specs.clear();
+
+    bool Reserved[4] = {};
+    for (Instruction &I : instructions(F)) {
+        if (isa<FenceInst>(&I)) Reserved[0] = true;
+        if (isa<AtomicCmpXchgInst>(&I)) Reserved[1] = true;
+        if (isa<AtomicRMWInst>(&I)) Reserved[2] = true;
+        if (isa<VAArgInst>(&I)) Reserved[3] = true;
+    }
+
+    static const uint8_t ReservedOpcodes[] = {
+        FENCE_OP, ATOMIC_CMPXCHG_OP, ATOMIC_RMW_OP, VAARG_OP};
+    SmallVector<uint8_t, 4> AvailableOpcodes;
+    for (unsigned I = 0; I < 4; ++I)
+        if (!Reserved[I])
+            AvailableOpcodes.push_back(ReservedOpcodes[I]);
+
+    std::set<Instruction *> SelectedInstructions;
+    for (BasicBlock &BB : *F) {
+        if (fusion_specs.size() >= AvailableOpcodes.size())
+            break;
+        for (Instruction &I : BB) {
+            if (fusion_specs.size() >= AvailableOpcodes.size())
+                break;
+            if (SelectedInstructions.count(&I))
+                continue;
+            auto *First = dyn_cast<BinaryOperator>(&I);
+            auto *Second = dyn_cast_or_null<BinaryOperator>(I.getNextNode());
+            if (!First || !Second || First->getParent() != Second->getParent() ||
+                !First->hasOneUse() || !isVMPFusionBinaryOpcode(First->getOpcode()) ||
+                !isVMPFusionBinaryOpcode(Second->getOpcode()) ||
+                First->hasNoSignedWrap() || First->hasNoUnsignedWrap() || First->isExact() ||
+                Second->hasNoSignedWrap() || Second->hasNoUnsignedWrap() || Second->isExact())
+                continue;
+
+            auto *IntTy = dyn_cast<IntegerType>(First->getType());
+            if (!IntTy || Second->getType() != IntTy)
+                continue;
+            unsigned Bits = IntTy->getBitWidth();
+            if (Bits != 8 && Bits != 16 && Bits != 32 && Bits != 64)
+                continue;
+
+            if (*First->user_begin() != Second)
+                continue;
+            bool IsLHS = Second->getOperand(0) == First;
+            if (!IsLHS && Second->getOperand(1) != First)
+                continue;
+
+            VMPFusionSpec Spec;
+            Spec.First = First;
+            Spec.Second = Second;
+            Spec.SemanticOpcode = AvailableOpcodes[fusion_specs.size()];
+            Spec.FirstOpcode = First->getOpcode();
+            Spec.SecondOpcode = Second->getOpcode();
+            Spec.Width = Bits;
+            Spec.FirstIsLHS = IsLHS;
+            uint8_t Choices;
+            if (getRandomBytes(&Choices, sizeof(Choices)))
+                report_fatal_error("VMP: cannot obtain fusion variant randomness");
+            Spec.HandlerVariant = (isVMPFusionCarryOpcode(Spec.FirstOpcode) ||
+                                   isVMPFusionCarryOpcode(Spec.SecondOpcode))
+                                      ? Choices & 1 : 0;
+            Spec.OperandLayout = (Choices >> 1) & 1;
+            fusion_specs.push_back(Spec);
+            SelectedInstructions.insert(First);
+            SelectedInstructions.insert(Second);
+        }
+    }
+
+    if (isIRObfuscationDebugEnabled()) {
+        for (const VMPFusionSpec &Spec : fusion_specs) {
+            errs() << "[VMP_FUSION] function=" << F->getName()
+                   << " opcode=" << (unsigned)Spec.SemanticOpcode
+                   << " first=" << Spec.First->getOpcodeName()
+                   << " second=" << Spec.Second->getOpcodeName()
+                   << " width=" << Spec.Width
+                   << " first_is_lhs=" << (Spec.FirstIsLHS ? 1 : 0)
+                   << " handler=" << (unsigned)Spec.HandlerVariant
+                   << " layout=" << (unsigned)Spec.OperandLayout << "\n";
+        }
+    }
+}
+
+void GOVMTranslator::handle_fused_binary(const VMPFusionSpec &Spec) {
+    BinaryOperator *Inst = Spec.Second;
+    if (!Inst || !Spec.First || !Spec.SemanticOpcode)
+        report_fatal_error("VMP: invalid fused binary translation state");
+
+    auto Entry = value_map.emplace(Inst, curr_data_offset);
+    int ResultOffset = Entry.first->second;
+    if (Entry.second)
+        curr_data_offset += modDataLayout->getTypeAllocSize(Inst->getType());
+
+    std::vector<uint8_t> Fields[4];
+    Fields[0] = pack(ResultOffset, pointer_size);
+    Fields[1] = GET_PACK_VALUE(Spec.First->getOperand(0));
+    Fields[2] = GET_PACK_VALUE(Spec.First->getOperand(1));
+    Value *ThirdOperand = Inst->getOperand(Spec.FirstIsLHS ? 1 : 0);
+    Fields[3] = GET_PACK_VALUE(ThirdOperand);
+
+    std::vector<uint8_t> HexCode = pack_op(Spec.SemanticOpcode);
+    for (unsigned Field : Spec.fieldOrder())
+        HexCode.insert(HexCode.end(), Fields[Field].begin(), Fields[Field].end());
+    vm_code.insert(vm_code.end(), HexCode.begin(), HexCode.end());
 }
 
 void GOVMTranslator::handle_inst(Instruction *ins) {
@@ -2213,8 +2410,27 @@ void GOVMTranslator::handle_inst(Instruction *ins) {
         int res_size = modDataLayout->getTypeAllocSize(inst->getType());
         curr_data_offset += res_size;
 
-        uint8_t cast_op = (uint8_t)inst->getOpcode();
+        // The bytecode cast ordinals are independent of LLVM Instruction.def.
+        uint8_t cast_op;
+        switch (inst->getOpcode()) {
+        case Instruction::Trunc: cast_op = inst->getType()->isIntegerTy(1) ? 13 : 0; break;
+        case Instruction::ZExt: cast_op = 1; break;
+        case Instruction::SExt: cast_op = 2; break;
+        case Instruction::FPTrunc: cast_op = 3; break;
+        case Instruction::FPExt: cast_op = 4; break;
+        case Instruction::FPToUI: cast_op = 5; break;
+        case Instruction::FPToSI: cast_op = 6; break;
+        case Instruction::UIToFP: cast_op = 7; break;
+        case Instruction::SIToFP: cast_op = 8; break;
+        case Instruction::PtrToInt: cast_op = 9; break;
+        case Instruction::IntToPtr: cast_op = 10; break;
+        case Instruction::BitCast: cast_op = 11; break;
+        case Instruction::AddrSpaceCast: cast_op = 12; break;
+        default: llvm_unreachable("unrecognized cast instruction");
+        }
         int op_size = modDataLayout->getTypeAllocSize(inst->getOperand(0)->getType());
+        if (inst->getOperand(0)->getType()->isIntegerTy(1))
+            op_size = 0; // i1 is stored in a byte, but its sign bit is bit zero.
         std::vector<uint8_t> packed_cast_op = pack(cast_op, 1);
         std::vector<uint8_t> packed_op_size = pack(op_size, 1);
         std::vector<uint8_t> packed_res = GET_PACK_VALUE(inst);
@@ -3456,7 +3672,17 @@ bool GOVMTranslator::run(){
     if (!prescan_supported_ir()) {
         return false;
     }
+    bool loweredMemoryOps = lowerVMPMemoryOps(*F);
+    auto failTranslation = [&]() {
+        rollback_created_ir();
+        // Never emit native expanded code while claiming VMP was skipped.
+        if (loweredMemoryOps)
+            report_fatal_error(Twine("VMP: translation failed after memory-operation lowering for ") +
+                               F->getName());
+        return false;
+    };
     lowerVMGEPOffsets(*F, *modDataLayout);
+    selectFusionCandidates();
     init();
     
     bool has_exception_handling = false;
@@ -3518,8 +3744,7 @@ bool GOVMTranslator::run(){
         
         if (bb_count >= MAX_BASIC_BLOCKS) {
             has_unsupported_instruction = true;
-            rollback_created_ir();
-            return false;
+            return failTranslation();
         }
 
         BasicBlock * bb = &*bbl;
@@ -3551,8 +3776,7 @@ bool GOVMTranslator::run(){
 
             if (total_instructions >= MAX_INSTRUCTIONS) {
                 has_unsupported_instruction = true;
-                rollback_created_ir();
-                return false;
+                return failTranslation();
             }
             
             if (!inst || inst->getParent() != bb) {
@@ -3591,15 +3815,31 @@ bool GOVMTranslator::run(){
             
             if (inst && inst->getParent() == bb) {
                 // errs() << "[Translator] Handling inst #" << total_instructions << ": " << inst->getOpcodeName() << "\n";
-                handle_inst(inst);
+                const VMPFusionSpec *Fusion = nullptr;
+                for (const VMPFusionSpec &Spec : fusion_specs) {
+                    if (Spec.First == inst) {
+                        Fusion = &Spec;
+                        break;
+                    }
+                    if (Spec.Second == inst) {
+                        Fusion = &Spec;
+                        break;
+                    }
+                }
+                if (Fusion && Fusion->First == inst) {
+                    // The first operation is encoded as part of its adjacent
+                    // dependent second operation.
+                } else if (Fusion && Fusion->Second == inst)
+                    handle_fused_binary(*Fusion);
+                else if (!Fusion)
+                    handle_inst(inst);
             }
             total_instructions++;
         }
         
         if (total_instructions >= MAX_INSTRUCTIONS) {
             has_unsupported_instruction = true;
-            rollback_created_ir();
-            return false;
+            return failTranslation();
         }
 
         uint32_t currbb_end = vm_code.size();
@@ -3689,8 +3929,7 @@ bool GOVMTranslator::run(){
     if (has_unsupported_instruction) {
         errs() << "[VMP Warning] Function '" << F->getName() << "' contains unsupported instructions.\n";
         errs() << "[VMP Warning] VMP protection has been skipped for this function.\n";
-        rollback_created_ir();
-        return false;  // 返回 false 表示跳过虚拟化
+        return failTranslation();
     }
 
     lowered_constexprs.clear();
@@ -3713,7 +3952,7 @@ bool GOVMTranslator::run(){
 class GOVMModifier {
 
     public:
-        GOVMModifier(Function * F, std::map<GlobalVariable *, int> *gv_value_map,
+        GOVMModifier(Function * F, std::map<GlobalValue *, int> *gv_value_map,
                      std::map<int, GEPInfo> *gep_info_map, std::map<int, BlockAddressInfo> *blockaddress_info_map,
                      std::map<Value *, int> *value_map,
                      GlobalVariable *gv_data_seg, GlobalVariable *gv_code_seg,
@@ -3763,7 +4002,7 @@ class GOVMModifier {
         Function * F;
         DataLayout * modDataLayout;
 
-        std::map<GlobalVariable *, int> *gv_value_map;
+        std::map<GlobalValue *, int> *gv_value_map;
         std::map<int, GEPInfo> *gep_info_map;
         std::map<int, BlockAddressInfo> *blockaddress_info_map;
         std::map<Value *, int> *value_map;
@@ -3802,11 +4041,15 @@ class GOVMModifier {
 
 void GOVMModifier::run() {
 
+    // 仅原函数声明不会展开 C++ 异常时借用；其余保留固定驻留，避免未知出口泄漏引用。
+    const bool qsegLease = F->doesNotThrow();
+
     if (isIRObfuscationDebugEnabled()) {
         errs() << "[GOVMModifier] Starting run() for function: " << F->getName() << "\n";
     }
 
     // 第二步改为强制内联，让 wrapper 尽量并回调用点。
+    F->removeFnAttr(Attribute::OptimizeNone);
     F->removeFnAttr(Attribute::NoInline);
     F->addFnAttr(Attribute::AlwaysInline);
     // 标记为 VMP 成果物，供后续 pass（如 Flattening）精确跳过：wrapper 仅是设置 VM
@@ -3871,6 +4114,14 @@ void GOVMModifier::run() {
     BasicBlock* body_bbl = BasicBlock::Create(this->Mod->getContext(), "entry", F);
     IRBuilder<> irbuilder(body_bbl);
 
+    Value *previousFrame = irbuilder.CreateLoad(gv_data_seg->getValueType(),
+                                                gv_data_seg, "vm_previous_frame");
+    auto *frameType = ArrayType::get(Type::getInt8Ty(Mod->getContext()), data_seg_size);
+    AllocaInst *dataFrame = irbuilder.CreateAlloca(frameType, nullptr, "vm_data_frame");
+    dataFrame->setAlignment(Align(16));
+    irbuilder.CreateMemSet(dataFrame, irbuilder.getInt8(0), data_seg_size, Align(16));
+    irbuilder.CreateStore(dataFrame, gv_data_seg);
+
     assert(!F->isVarArg());
 
     if (isIRObfuscationDebugEnabled()) {
@@ -3899,14 +4150,13 @@ void GOVMModifier::run() {
         errs() << "[GOVMModifier]   Storing global variable addresses (gv_value_map size=" << gv_value_map->size() << ")...\n";
     }
     for (auto p: *gv_value_map) {
-        GlobalVariable *gv = p.first;
+        GlobalValue *gv = p.first;
         int offset = p.second;
 
         Value * gv_addr_int = irbuilder.CreatePtrToInt(gv,Type::getInt64Ty(Mod->getContext()));
 
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
         Value * offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), offset);
-        Value * gepinst = irbuilder.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+        Value * gepinst = irbuilder.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
 
         Value * ptr = irbuilder.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
 
@@ -3932,9 +4182,8 @@ void GOVMModifier::run() {
         Value * result_addr = irbuilder.CreateAdd(gv_addr_int, offset_int);
 
         // 存储结果地址到 data_seg
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
         Value * data_offset_val = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), data_offset);
-        Value * gepinst = irbuilder.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, data_offset_val}, "");
+        Value * gepinst = irbuilder.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, data_offset_val);
         Value * ptr = irbuilder.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
         irbuilder.CreateStore(result_addr, ptr);
 
@@ -3952,9 +4201,8 @@ void GOVMModifier::run() {
         BlockAddress *BA = p.second.BA;
 
         Value *ba_addr_int = irbuilder.CreatePtrToInt(BA, Type::getInt64Ty(Mod->getContext()));
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), 0);
         Value *offset_value = ConstantInt::get(Type::getInt64Ty(Mod->getContext()), data_offset);
-        Value *gepinst = irbuilder.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, offset_value}, "");
+        Value *gepinst = irbuilder.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, offset_value);
         Value *ptr = irbuilder.CreatePointerCast(gepinst, PointerType::get(Mod->getContext(), 0));
         irbuilder.CreateStore(ba_addr_int, ptr);
     }
@@ -3977,9 +4225,8 @@ void GOVMModifier::run() {
         
         int offset = it->second.second;
         
-        ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(F->getContext()), 0);
         Value * const_curr_value_offset = ConstantInt::get(Type::getInt64Ty(F->getContext()), offset);
-        Value * gepinst = irbuilder.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, const_curr_value_offset}, "");
+        Value * gepinst = irbuilder.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, const_curr_value_offset);
 
         Value * ptr = irbuilder.CreatePointerCast(gepinst, PointerType::get(F->getContext(), 0));
         
@@ -3991,11 +4238,12 @@ void GOVMModifier::run() {
     }
 
 
-    Value * data_seg_ptr2int = irbuilder.CreatePtrToInt(gv_data_seg, Type::getInt64Ty(Mod->getContext()));
+    Value * data_seg_ptr2int = irbuilder.CreatePtrToInt(dataFrame, Type::getInt64Ty(Mod->getContext()));
     irbuilder.CreateStore(data_seg_ptr2int, data_seg_addr);
-    Value * code_seg_ptr2int = irbuilder.CreatePtrToInt(gv_code_seg, Type::getInt64Ty(Mod->getContext()));
+    setSegmentLifetime(*F, gv_code_seg, qsegLease);
+    Value * code_seg_ptr2int = irbuilder.CreatePtrToInt(segmentVMData(irbuilder, gv_code_seg, qsegLease), Type::getInt64Ty(Mod->getContext()));
     irbuilder.CreateStore(code_seg_ptr2int, code_seg_addr);
-    irbuilder.CreateStore(code_seg_ptr2int, dispatch_code_seg_addr);
+    irbuilder.CreateStore(irbuilder.CreatePtrToInt(gv_code_seg, Type::getInt64Ty(Mod->getContext())), dispatch_code_seg_addr);
 
     StoreInst *ndkp_vmkey_store = irbuilder.CreateStore(ConstantInt::get(Type::getInt64Ty(Mod->getContext()), vm_function_key), vm_function_key_gv);
     // 打 !ndkp.vmpkey.entry 标记：供 CertBind（-irobf-cert-bind）按标记命中此入口桩密钥常量
@@ -4016,6 +4264,9 @@ void GOVMModifier::run() {
     }
     irbuilder.CreateCall(govm_interpreter);
 
+    // 在正常返回和 VM 记录的异常传播分支之前归还；递归各层分别持有引用。
+    if (qsegLease) releaseVMData(irbuilder, gv_code_seg);
+
     BasicBlock *normalReturnBB = BasicBlock::Create(this->Mod->getContext(), "vm_normal_return", F);
     BasicBlock *resumeExceptionBB = BasicBlock::Create(this->Mod->getContext(), "vm_resume_exception", F);
     Value *exceptionThrownFlag = irbuilder.CreateLoad(Type::getInt8Ty(Mod->getContext()), exception_thrown_gv);
@@ -4032,17 +4283,20 @@ void GOVMModifier::run() {
 
     if (!F->getReturnType()->isVoidTy()) {
         ConstantInt *Zero = ConstantInt::get(Type::getInt64Ty(F->getContext()), 0);
-        Value * gepinst = normalBuilder.CreateGEP(gv_data_seg->getValueType(), gv_data_seg, {Zero, Zero}, "");
+        Value * gepinst = normalBuilder.CreateGEP(Type::getInt8Ty(Mod->getContext()), dataFrame, Zero);
         Value * ptr = normalBuilder.CreatePointerCast(gepinst, PointerType::get(F->getContext(), 0));
         Value * retval = normalBuilder.CreateLoad(F->getReturnType(), ptr);
+        normalBuilder.CreateStore(previousFrame, gv_data_seg);
         normalBuilder.CreateRet(retval);
     }
     else {
+        normalBuilder.CreateStore(previousFrame, gv_data_seg);
         normalBuilder.CreateRetVoid();
     }
 
     IRBuilder<> resumeBuilder(resumeExceptionBB);
     Value *resumeExceptionPtr = resumeBuilder.CreateLoad(PointerType::get(Mod->getContext(), 0), exception_ptr_gv);
+    resumeBuilder.CreateStore(previousFrame, gv_data_seg);
     resumeBuilder.CreateCall(resume_unwind_helper, {resumeExceptionPtr});
     resumeBuilder.CreateUnreachable();
 }
@@ -4558,9 +4812,15 @@ static void addPhiIncomingForNewDispatchPred(BasicBlock *Dest,
             }
         }
         if (!Incoming) {
-            Incoming = UndefValue::get(PN.getType());
+            report_fatal_error("VMP: PHI is missing its original dispatch edge");
         }
+
         PN.addIncoming(Incoming, NewPred);
+
+        int NewIndex = PN.getBasicBlockIndex(NewPred);
+        if (NewIndex < 0 || PN.getIncomingValue((unsigned)NewIndex) != Incoming) {
+            report_fatal_error("VMP: failed to add fused continuation PHI incoming");
+        }
     }
 }
 
@@ -4581,9 +4841,357 @@ static void removePhiIncomingForOldDispatchPred(BasicBlock *Dest,
     }
 }
 
+static bool switchHasSuccessor(const SwitchInst *SI, BasicBlock *Dest) {
+    if (!SI || !Dest) {
+        return false;
+    }
+    if (SI->getDefaultDest() == Dest) {
+        return true;
+    }
+    for (auto CaseIt = SI->case_begin(); CaseIt != SI->case_end(); ++CaseIt) {
+        if (CaseIt->getCaseSuccessor() == Dest) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct VMPFusionContinuation {
+    BasicBlock *Block = nullptr;
+    SmallVector<std::pair<PHINode *, Value *>, 4> Incoming;
+};
+
+static VMPFusionContinuation findFusionContinuation(SwitchInst *SI) {
+    if (!SI)
+        report_fatal_error("VMP: missing fusion dispatch switch");
+
+    VMPFusionContinuation Continuation;
+    BasicBlock *ScalarHandler = nullptr;
+    for (auto Case : SI->cases()) {
+        uint64_t Opcode = Case.getCaseValue()->getZExtValue();
+        if (Opcode == NOP_OP)
+            Continuation.Block = Case.getCaseSuccessor();
+        if (Opcode == BinaryOperator_OP)
+            ScalarHandler = Case.getCaseSuccessor();
+    }
+    if (!Continuation.Block || !ScalarHandler || ScalarHandler == Continuation.Block)
+        report_fatal_error("VMP: missing scalar fusion continuation");
+
+    // NOP is never returned by get_opcode(), so optimization may assign its
+    // unreachable PHI edge any value.  Use the real scalar arithmetic handler's
+    // normal exits instead; they continue in the same BB as a fused handler.
+    SmallVector<BasicBlock *, 32> Pending = {ScalarHandler};
+    SmallPtrSet<BasicBlock *, 32> Visited;
+    SmallPtrSet<BasicBlock *, 8> Exits;
+    while (!Pending.empty()) {
+        BasicBlock *BB = Pending.pop_back_val();
+        if (!Visited.insert(BB).second)
+            continue;
+        if (BB == SI->getParent())
+            report_fatal_error("VMP: scalar handler bypasses its continuation");
+        for (BasicBlock *Successor : successors(BB)) {
+            if (Successor == Continuation.Block)
+                Exits.insert(BB);
+            else
+                Pending.push_back(Successor);
+        }
+    }
+    if (Exits.empty())
+        report_fatal_error("VMP: scalar handler has no normal continuation");
+
+    DominatorTree DT(*SI->getFunction());
+    for (PHINode &PN : Continuation.Block->phis()) {
+        Value *Incoming = nullptr;
+        for (BasicBlock *Pred : Exits) {
+            int Index = PN.getBasicBlockIndex(Pred);
+            if (Index < 0)
+                report_fatal_error("VMP: scalar continuation PHI is missing an edge");
+            Value *ValueOnEdge = PN.getIncomingValue((unsigned)Index);
+            if (Incoming && Incoming != ValueOnEdge)
+                report_fatal_error("VMP: scalar continuation PHI is ambiguous");
+            Incoming = ValueOnEdge;
+        }
+        if (auto *I = dyn_cast<Instruction>(Incoming))
+            if (!DT.dominates(I, SI))
+                report_fatal_error("VMP: scalar continuation value is not available at dispatch");
+        Continuation.Incoming.push_back({&PN, Incoming});
+    }
+    return Continuation;
+}
+
+static bool specializeFusionOpcode(Function *Clone,
+                                   uint64_t FunctionKey,
+                                   const VMPFusionSpec &Spec,
+                                   const bool *UsedOpcodes,
+                                   const VMPFusionContinuation &NormalContinuation) {
+    auto FusionFailure = []() -> void {
+        report_fatal_error("VMP: emitted fusion opcode specialization failed");
+    };
+    if (!Clone || !Spec.First || !Spec.Second || !UsedOpcodes ||
+        Spec.SemanticOpcode > OP_TOTAL || !UsedOpcodes[Spec.SemanticOpcode] ||
+        !isVMPFusionBinaryOpcode(Spec.FirstOpcode) ||
+        !isVMPFusionBinaryOpcode(Spec.SecondOpcode) ||
+        Spec.HandlerVariant > 1 || Spec.OperandLayout > 1 ||
+        (Spec.HandlerVariant && !isVMPFusionCarryOpcode(Spec.FirstOpcode) &&
+         !isVMPFusionCarryOpcode(Spec.SecondOpcode)) ||
+        (Spec.Width != 8 && Spec.Width != 16 && Spec.Width != 32 && Spec.Width != 64))
+        FusionFailure();
+
+    SwitchInst *SI = findVmOpcodeDispatchSwitch(Clone);
+    if (!SI)
+        FusionFailure();
+
+    BasicBlock *Continuation = NormalContinuation.Block;
+    BasicBlock *OldFusionHandler = nullptr;
+    unsigned FusionSuccessorIndex = 0;
+    unsigned CaseIndex = 0;
+    for (auto CaseIt = SI->case_begin(); CaseIt != SI->case_end(); ++CaseIt, ++CaseIndex) {
+        uint64_t Semantic = CaseIt->getCaseValue()->getZExtValue();
+        if (Semantic == Spec.SemanticOpcode) {
+            if (OldFusionHandler)
+                FusionFailure();
+            OldFusionHandler = CaseIt->getCaseSuccessor();
+            FusionSuccessorIndex = CaseIndex + 1;
+        }
+    }
+    if (!Continuation || !OldFusionHandler || OldFusionHandler == Continuation)
+        FusionFailure();
+
+    Module *M = Clone->getParent();
+    LLVMContext &Ctx = Clone->getContext();
+    Type *I64Ty = Type::getInt64Ty(Ctx);
+    Type *I32Ty = Type::getInt32Ty(Ctx);
+    FunctionType *ReadType = FunctionType::get(I64Ty, false);
+    FunctionType *WriteType = FunctionType::get(Type::getVoidTy(Ctx),
+                                                 {I64Ty, I64Ty, I32Ty}, false);
+    Function *ReadTarget = M->getFunction("vmp_fusion_read_target");
+    Function *ReadValue = M->getFunction("vmp_fusion_read_value");
+    Function *WriteResult = M->getFunction("vmp_fusion_write_result");
+    auto IsBridge = [](Function *F, FunctionType *Ty) {
+        return F && !F->isDeclaration() && F->getFunctionType() == Ty &&
+               F->getCallingConv() == CallingConv::C;
+    };
+    if (!IsBridge(ReadTarget, ReadType) || !IsBridge(ReadValue, ReadType) ||
+        !IsBridge(WriteResult, WriteType))
+        FusionFailure();
+
+    BasicBlock *FusionBB = BasicBlock::Create(
+        Ctx, "vmp.fusion." + vmpHex64(FunctionKey), Clone, Continuation);
+    IRBuilder<> Builder(FusionBB);
+    SmallVector<CallBase *, 5> PendingBridgeCalls;
+    Value *Fields[4] = {};
+    static const char *FieldNames[] = {
+        "vmp.fusion.target", "vmp.fusion.lhs", "vmp.fusion.rhs", "vmp.fusion.third"};
+    for (unsigned Field : Spec.fieldOrder()) {
+        CallInst *Read = Builder.CreateCall(Field == 0 ? ReadTarget : ReadValue,
+                                            {}, FieldNames[Field]);
+        Fields[Field] = Read;
+        PendingBridgeCalls.push_back(Read);
+    }
+    Value *Target = Fields[0];
+
+    IntegerType *ValueTy = IntegerType::get(Ctx, Spec.Width);
+    Value *LHS = Builder.CreateTrunc(Fields[1], ValueTy);
+    Value *RHS = Builder.CreateTrunc(Fields[2], ValueTy);
+    Value *Third = Builder.CreateTrunc(Fields[3], ValueTy);
+    bool UsedCarry = false;
+    auto BuildBinary = [&](unsigned Opcode, Value *A, Value *B) -> Value * {
+        if (Spec.HandlerVariant && !UsedCarry && isVMPFusionCarryOpcode(Opcode)) {
+            UsedCarry = true;
+            BasicBlock *Before = Builder.GetInsertBlock();
+            BasicBlock *Loop = BasicBlock::Create(Ctx, "vmp.fusion.carry", Clone, Continuation);
+            BasicBlock *Done = BasicBlock::Create(Ctx, "vmp.fusion.carry.done", Clone, Continuation);
+            Builder.CreateBr(Loop);
+            Builder.SetInsertPoint(Loop);
+            PHINode *Accum = Builder.CreatePHI(ValueTy, 2, "vmp.fusion.accum");
+            PHINode *Carry = Builder.CreatePHI(ValueTy, 2, "vmp.fusion.pending");
+            Accum->addIncoming(A, Before);
+            Carry->addIncoming(B, Before);
+            BasicBlock *Step = BasicBlock::Create(Ctx, "vmp.fusion.carry.step", Clone, Done);
+            Builder.CreateCondBr(Builder.CreateIsNull(Carry), Done, Step);
+            Builder.SetInsertPoint(Step);
+            // Each round moves the remaining carry/borrow one bit left, so
+            // modulo-2^Width arithmetic terminates in at most Width rounds.
+            Value *Bits = Opcode == Instruction::Sub ? Builder.CreateNot(Accum) : Accum;
+            Value *NextCarry = Builder.CreateShl(Builder.CreateAnd(Bits, Carry), 1);
+            Value *NextAccum = Builder.CreateXor(Accum, Carry);
+            Builder.CreateBr(Loop);
+            Accum->addIncoming(NextAccum, Step);
+            Carry->addIncoming(NextCarry, Step);
+            Builder.SetInsertPoint(Done);
+            return Accum;
+        }
+        switch (Opcode) {
+        case Instruction::Add: return Builder.CreateAdd(A, B);
+        case Instruction::Sub: return Builder.CreateSub(A, B);
+        case Instruction::Mul: return Builder.CreateMul(A, B);
+        case Instruction::And: return Builder.CreateAnd(A, B);
+        case Instruction::Or: return Builder.CreateOr(A, B);
+        case Instruction::Xor: return Builder.CreateXor(A, B);
+        default: FusionFailure(); return nullptr;
+        }
+    };
+    Value *FirstResult = BuildBinary(Spec.FirstOpcode, LHS, RHS);
+    Value *SecondLHS = Spec.FirstIsLHS ? FirstResult : Third;
+    Value *SecondRHS = Spec.FirstIsLHS ? Third : FirstResult;
+    Value *Result = BuildBinary(Spec.SecondOpcode, SecondLHS, SecondRHS);
+    Value *Result64 = Spec.Width == 64 ? Result : Builder.CreateZExt(Result, I64Ty);
+    CallInst *WriteCall = Builder.CreateCall(
+        WriteResult, {Target, Result64, ConstantInt::get(I32Ty, Spec.Width / 8)});
+    PendingBridgeCalls.push_back(WriteCall);
+    BranchInst *ContinueBranch = Builder.CreateBr(Continuation);
+
+    // Inline one call at a time and remove its pointer from the pending list
+    // before InlineFunction erases the call instruction.  This keeps the
+    // iteration free of stale CallBase pointers if inlining mutates the block.
+    while (!PendingBridgeCalls.empty()) {
+        CallBase *Call = PendingBridgeCalls.pop_back_val();
+        if (!Call || !Call->getParent())
+            FusionFailure();
+        InlineFunctionInfo IFI;
+        InlineResult Result = InlineFunction(*Call, IFI);
+        if (!Result.isSuccess())
+            FusionFailure();
+    }
+    if (!ContinueBranch->getParent() ||
+        ContinueBranch->getSuccessor(0) != Continuation)
+        FusionFailure();
+
+    SI->setSuccessor(FusionSuccessorIndex, FusionBB);
+    if (!switchHasSuccessor(SI, OldFusionHandler))
+        removePhiIncomingForOldDispatchPred(OldFusionHandler, SI->getParent());
+    for (auto [PN, Incoming] : NormalContinuation.Incoming) {
+        if (PN->getParent() != Continuation)
+            FusionFailure();
+        PN->addIncoming(Incoming, ContinueBranch->getParent());
+        int Index = PN->getBasicBlockIndex(ContinueBranch->getParent());
+        if (Index < 0 || PN->getIncomingValue((unsigned)Index) != Incoming)
+            FusionFailure();
+    }
+
+    removeFromUsedLists(*M, [&](Constant *C) {
+        Constant *Stripped = C->stripPointerCasts();
+        return Stripped == ReadTarget || Stripped == ReadValue ||
+               Stripped == WriteResult;
+    });
+
+    if (verifyFunction(*Clone, &errs()))
+        FusionFailure();
+
+    if (isIRObfuscationDebugEnabled()) {
+        errs() << "[VMP_FUSION_SPECIALIZE] clone=" << Clone->getName()
+               << " semantic=" << (unsigned)Spec.SemanticOpcode
+               << " width=" << Spec.Width
+               << " first=" << Spec.FirstOpcode
+               << " second=" << Spec.SecondOpcode
+               << " handler=" << (unsigned)Spec.HandlerVariant
+               << " layout=" << (unsigned)Spec.OperandLayout << "\n";
+    }
+    return true;
+}
+
+// Fusion bridge functions are imported with the interpreter bitcode so that
+// each private clone can inline their stateful operations.  Once all clones
+// have been specialized, no definition should remain in the output module.
+// Keep externally supplied declarations intact; they may be resolved by the
+// final link and are not owned by this pass.
+static void cleanupVMPFusionHelpers(Module &M) {
+    static constexpr StringLiteral HelperNames[] = {
+        "vmp_fusion_read_target",
+        "vmp_fusion_read_value",
+        "vmp_fusion_write_result",
+    };
+
+    SmallVector<Function *, 3> Definitions;
+    for (StringLiteral Name : HelperNames) {
+        Function *Helper = M.getFunction(Name);
+        if (Helper && !Helper->isDeclaration())
+            Definitions.push_back(Helper);
+    }
+    if (Definitions.empty())
+        return;
+
+    // The interpreter module contributes llvm.used/llvm.compiler.used entries
+    // through appending globals.  Rebuild those arrays explicitly after the
+    // link: this also handles the opaque-pointer ConstantArray shape produced
+    // by the linker, where the generic helper can leave a stale aggregate use
+    // behind.
+    auto IsFusionHelper = [&](Constant *C) {
+        Constant *Stripped = C->stripPointerCasts();
+        return llvm::any_of(Definitions, [&](Function *Helper) {
+            return Stripped == Helper;
+        });
+    };
+    auto RemoveFromUsedList = [&](StringRef Name) {
+        GlobalVariable *GV = M.getNamedGlobal(Name);
+        if (!GV || !GV->hasInitializer())
+            return;
+        auto *Array = dyn_cast<ConstantArray>(GV->getInitializer());
+        if (!Array)
+            return;
+
+        SmallVector<Constant *, 16> Kept;
+        Kept.reserve(Array->getNumOperands());
+        bool Changed = false;
+        for (Value *Operand : Array->operands()) {
+            Constant *Entry = cast<Constant>(Operand);
+            if (IsFusionHelper(Entry)) {
+                Changed = true;
+                continue;
+            }
+            Kept.push_back(Entry);
+        }
+        if (!Changed)
+            return;
+
+        Type *ElementType = Array->getType()->getElementType();
+        GlobalValue::ThreadLocalMode ThreadLocalMode =
+            GV->getThreadLocalMode();
+        unsigned AddressSpace = GV->getAddressSpace();
+        if (Kept.empty()) {
+            GV->eraseFromParent();
+            return;
+        }
+
+        ArrayType *NewArrayType = ArrayType::get(ElementType, Kept.size());
+        auto *Replacement = new GlobalVariable(
+            M, NewArrayType, false, GlobalValue::AppendingLinkage,
+            ConstantArray::get(NewArrayType, Kept), "", GV, ThreadLocalMode,
+            AddressSpace);
+        Replacement->setSection(GV->getSection());
+        Replacement->takeName(GV);
+        GV->eraseFromParent();
+    };
+    RemoveFromUsedList("llvm.used");
+    RemoveFromUsedList("llvm.compiler.used");
+
+    for (Function *Helper : Definitions) {
+        Helper->removeDeadConstantUsers();
+        if (!Helper->use_empty()) {
+            if (isIRObfuscationDebugEnabled()) {
+                errs() << "[VMP_FUSION_CLEANUP] remaining uses for "
+                       << Helper->getName() << ":\n";
+                for (Use &U : Helper->uses()) {
+                    errs() << "  user=";
+                    U.getUser()->print(errs());
+                    errs() << "\n";
+                }
+            }
+            report_fatal_error(Twine("VMP: fusion bridge helper still has uses: ") +
+                               Helper->getName());
+        }
+        if (isIRObfuscationDebugEnabled())
+            errs() << "[VMP_FUSION_CLEANUP] erased=" << Helper->getName()
+                   << "\n";
+        Helper->eraseFromParent();
+    }
+}
+
 static bool randomizeVmOpcodeDispatch(Function *Clone,
                                       uint64_t FunctionKey,
-                                      GlobalVariable *SaltGV) {
+                                      GlobalVariable *SaltGV,
+                                      const uint8_t *DispatchMap,
+                                      const bool *UsedOpcodes) {
     SwitchInst *SI = findVmOpcodeDispatchSwitch(Clone);
     if (!SI) {
         if (isIRObfuscationDebugEnabled() && Clone) {
@@ -4602,9 +5210,19 @@ static bool randomizeVmOpcodeDispatch(Function *Clone,
     }
 
     std::vector<VMPDispatchCase> Cases;
+    std::set<BasicBlock *> OriginalDestinations = {DefaultDest};
     Cases.reserve(SI->getNumCases());
     for (auto CaseIt = SI->case_begin(); CaseIt != SI->case_end(); ++CaseIt) {
-        Cases.push_back({CaseIt->getCaseValue(), CaseIt->getCaseSuccessor()});
+        uint64_t Semantic = CaseIt->getCaseValue()->getZExtValue();
+        if (Semantic > OP_TOTAL)
+            return false;
+        OriginalDestinations.insert(CaseIt->getCaseSuccessor());
+        // Only remove handlers unreachable from this method's serialized code.
+        // Wire mappings, payload encryption and the invalid-opcode path stay intact.
+        if (!UsedOpcodes[Semantic])
+            continue;
+        Cases.push_back({ConstantInt::get(OpcodeTy, DispatchMap[Semantic]),
+                         CaseIt->getCaseSuccessor()});
     }
     if (Cases.empty()) {
         return false;
@@ -4630,14 +5248,12 @@ static bool randomizeVmOpcodeDispatch(Function *Clone,
             Ctx, BaseName + "." + std::to_string(I), F));
     }
 
-    std::set<BasicBlock *> Destinations;
     for (size_t I = 0; I < Cases.size(); ++I) {
         BasicBlock *TestBB = TestBlocks[I];
         BasicBlock *CaseDest = Cases[I].Dest;
         BasicBlock *FalseDest = (I + 1 < Cases.size()) ? TestBlocks[I + 1] : DefaultDest;
 
         addPhiIncomingForNewDispatchPred(CaseDest, SwitchBB, TestBB);
-        Destinations.insert(CaseDest);
 
         IRBuilder<> Builder(TestBB);
         Value *LHS = OpcodeValue;
@@ -4661,15 +5277,15 @@ static bool randomizeVmOpcodeDispatch(Function *Clone,
     }
 
     addPhiIncomingForNewDispatchPred(DefaultDest, SwitchBB, TestBlocks.back());
-    Destinations.insert(DefaultDest);
 
     IRBuilder<> EntryBuilder(SI);
     EntryBuilder.CreateBr(TestBlocks.front());
     SI->eraseFromParent();
 
-    for (BasicBlock *Dest : Destinations) {
+    for (BasicBlock *Dest : OriginalDestinations) {
         removePhiIncomingForOldDispatchPred(Dest, SwitchBB);
     }
+    removeUnreachableBlocks(*Clone);
 
     if (isIRObfuscationDebugEnabled()) {
         errs() << "[VMP_DISPATCH_RANDOMIZE] clone=" << F->getName()
@@ -4682,12 +5298,34 @@ static bool randomizeVmOpcodeDispatch(Function *Clone,
     return true;
 }
 
+// Resolve each TLS address once per invocation; keep all loads/stores live so
+// nested VM calls still observe the wrapper's saved/restored active frame.
+static void pinInterpreterTLSAddresses(Function &F) {
+  SmallVector<Constant *, 32> TLS;
+  for (GlobalVariable &GV : F.getParent()->globals())
+    if (GV.isThreadLocal()) TLS.push_back(&GV);
+  convertUsersOfConstantsToInstructions(TLS, &F);
+  IRBuilder<> B(&*F.getEntryBlock().getFirstInsertionPt());
+  for (Constant *C : TLS) {
+    SmallVector<Use *, 32> Uses;
+    for (Use &U : C->uses())
+      if (auto *I = dyn_cast<Instruction>(U.getUser()))
+        if (I->getFunction() == &F) Uses.push_back(&U);
+    if (Uses.empty()) continue;
+    Value *Address = B.CreateThreadLocalAddress(C);
+    for (Use *U : Uses) U->set(Address);
+  }
+}
+
 static Function *cloneVmInterpreterForFunction(Module *M,
                                                Function *SharedInterpreter,
                                                Function *TargetFunction,
-                                               uint64_t FunctionKey) {
+                                               uint64_t FunctionKey,
+                                               const uint8_t *DispatchMap,
+                                               const bool *UsedOpcodes,
+                                               ArrayRef<VMPFusionSpec> FusionSpecs) {
     if (!M || !SharedInterpreter || !TargetFunction || SharedInterpreter->empty()) {
-        return SharedInterpreter;
+        report_fatal_error("VMP: missing interpreter for private opcode dispatch");
     }
 
     std::string Suffix = vmpMakeSafeSymbolSuffix(TargetFunction->getName(), FunctionKey);
@@ -4733,7 +5371,19 @@ static Function *cloneVmInterpreterForFunction(Module *M,
     LoadInst *SaltLoad = Builder.CreateLoad(I64Ty, SaltGV, "vmp.clone.salt");
     SaltLoad->setVolatile(true);
 
-    randomizeVmOpcodeDispatch(Clone, FunctionKey, SaltGV);
+    // Snapshot before any reserved opcode replaces the scalar handler itself.
+    VMPFusionContinuation NormalContinuation;
+    if (!FusionSpecs.empty())
+        NormalContinuation = findFusionContinuation(findVmOpcodeDispatchSwitch(Clone));
+    for (const VMPFusionSpec &Spec : FusionSpecs)
+        if (!specializeFusionOpcode(Clone, FunctionKey, Spec, UsedOpcodes,
+                                    NormalContinuation))
+            report_fatal_error("VMP: emitted fusion opcode specialization failed");
+
+    if (!randomizeVmOpcodeDispatch(Clone, FunctionKey, SaltGV, DispatchMap, UsedOpcodes))
+        report_fatal_error("VMP: private opcode dispatch specialization failed");
+
+    pinInterpreterTLSAddresses(*Clone);
 
     if (isIRObfuscationDebugEnabled()) {
         errs() << "[VMP_INTERPRETER_CLONE] function=" << TargetFunction->getName()
@@ -4872,6 +5522,9 @@ void GOVMInterpreter::run() {
         if (pre_link_functions.count(Fn.getName().str()))
             continue;
         Fn.setLinkage(GlobalValue::InternalLinkage);
+        // Internal helpers belong to this VM instance. Keeping their original
+        // COMDAT lets another VMP TU discard sections still referenced here.
+        Fn.setComdat(nullptr);
         Fn.setDSOLocal(true);
         Fn.setSection(".AProtect.text");
         normalizeLocalDefaultVisibility(&Fn);
@@ -5039,6 +5692,49 @@ namespace {
         return false;
     }
 
+// A receipt is attached only after replacement and interpreter linkage succeed.
+static void recordVMProtection(Function *F, GlobalVariable *Code, Function *Interpreter) {
+  bool CallsInterpreter = false;
+  if (Interpreter)
+    for (Instruction &I : instructions(F))
+      if (auto *Call = dyn_cast<CallBase>(&I))
+        CallsInterpreter |= Call->getCalledFunction() == Interpreter;
+  bool Valid = Code && Code->hasInitializer() && Interpreter &&
+               !Interpreter->isDeclaration() && CallsInterpreter &&
+               !verifyFunction(*F, &errs());
+  if (!Valid) {
+    if (isVMProtectStrictEnabled())
+      report_fatal_error(Twine("VMP strict: replacement or interpreter linkage failed for ") + F->getName());
+    return;
+  }
+  F->setMetadata("ndkp.vmp.protected", MDNode::get(F->getContext(), {
+      ValueAsMetadata::get(Code), ValueAsMetadata::get(Interpreter)}));
+}
+
+static void rejectStrictVMProtection(Function *F, StringRef Reason) {
+  if (isVMProtectStrictEnabled())
+    report_fatal_error(Twine("VMP strict: ") + F->getName() + ": " + Reason);
+}
+
+static void validateStrictVMTargets(Module &M) {
+  if (!isVMProtectStrictEnabled())
+    return;
+  for (Function &F : M)
+    if (isVMProtectTarget(&F) && F.isDeclaration())
+      rejectStrictVMProtection(&F, "declaration-only function");
+  std::istringstream Names(getVMFunctionsList());
+  std::string Name;
+  while (std::getline(Names, Name, ';')) {
+    if (Name.empty())
+      continue;
+    Function *F = M.getFunction(Name);
+    if (!F || !isVMProtectTarget(F))
+      report_fatal_error(Twine("VMP strict: requested function missing or excluded: ") + Name);
+    if (F->isDeclaration())
+      rejectStrictVMProtection(F, "declaration-only function");
+  }
+}
+
 struct VMProtect : public ModulePass {
   static char ID;
   bool flag;
@@ -5049,6 +5745,7 @@ struct VMProtect : public ModulePass {
   }
   virtual bool runOnModule(Module &M)
   {
+      validateStrictVMTargets(M);
 
       if (isIRObfuscationDebugEnabled()) {
         errs() << "[DEBUG] VMProtect: Starting runOnModule\n";
@@ -5064,12 +5761,14 @@ struct VMProtect : public ModulePass {
         if(toObfuscateFunction(this->flag,F,"vmp"))
         {
           if(F->isVarArg()) {
+            rejectStrictVMProtection(F, "variadic function");
             errs() << "[VMP Warning] Function '" << F->getName()
                    << "' is variadic, which is not supported by VMP.\n";
             errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
             continue;
           }
           if (F->isDeclaration()) {
+            rejectStrictVMProtection(F, "declaration-only function");
             errs() << "[VMP Warning] Function '" << F->getName()
                    << "' is declaration-only, which is not supported by VMP.\n";
             errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
@@ -5093,6 +5792,8 @@ struct VMProtect : public ModulePass {
         GOVMTranslator *translator = new GOVMTranslator(F);
         if (translator->run()) {
           translators.push_back(translator);
+        } else {
+          rejectStrictVMProtection(F, "translation rejected; see preceding diagnostic");
         }
       }
 
@@ -5129,7 +5830,9 @@ struct VMProtect : public ModulePass {
       for (GOVMTranslator *translator : translators) {
         Function *F = translator->get_function();
         Function *vm_interpreter_func = cloneVmInterpreterForFunction(
-            &M, shared_vm_interpreter_func, F, translator->get_vm_function_key());
+            &M, shared_vm_interpreter_func, F, translator->get_vm_function_key(),
+            translator->get_opcode_dispatch_map(), translator->get_used_opcodes(),
+            translator->get_fusion_specs());
         GOVMModifier *modifier = new GOVMModifier(F, translator->get_gv_value_map(), translator->get_gep_info_map(),
                                                    translator->get_blockaddress_info_map(),
                                                    translator->get_value_map(),
@@ -5152,11 +5855,13 @@ struct VMProtect : public ModulePass {
                                                    resume_unwind_helper_func,
                                                    translator->get_data_seg_size());
         modifier->run();
+        recordVMProtection(F, translator->get_gv_code_seg(), vm_interpreter_func);
         if (isIRObfuscationDebugEnabled()) {
           errs() << "[VMP] Function done: " << F->getName() << "\n";
         }
       }
 
+      cleanupVMPFusionHelpers(M);
       normalizeModuleLocalDefaultVisibility(M);
       return true;
 
@@ -5174,6 +5879,7 @@ Pass *llvm::createVMProtectPass(bool flag) {
 
 // New PassManager support
 PreservedAnalyses llvm::VMProtectPass::run(Module &M, ModuleAnalysisManager &AM) {
+  validateStrictVMTargets(M);
   bool changed = false;
   
   std::vector<Function *> functions_to_process;
@@ -5183,12 +5889,14 @@ PreservedAnalyses llvm::VMProtectPass::run(Module &M, ModuleAnalysisManager &AM)
     if(toObfuscateFunction(this->flag,F,"vmp"))
     {
       if(F->isVarArg()) {
+        rejectStrictVMProtection(F, "variadic function");
         errs() << "[VMP Warning] Function '" << F->getName()
                << "' is variadic, which is not supported by VMP.\n";
         errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
         continue;
       }
       if (F->isDeclaration()) {
+        rejectStrictVMProtection(F, "declaration-only function");
         errs() << "[VMP Warning] Function '" << F->getName()
                << "' is declaration-only, which is not supported by VMP.\n";
         errs() << "[VMP Warning] Skipping VMP protection for this function.\n";
@@ -5209,6 +5917,8 @@ PreservedAnalyses llvm::VMProtectPass::run(Module &M, ModuleAnalysisManager &AM)
     GOVMTranslator *translator = new GOVMTranslator(F);
     if (translator->run()) {
       translators.push_back(translator);
+    } else {
+      rejectStrictVMProtection(F, "translation rejected; see preceding diagnostic");
     }
   }
 
@@ -5245,7 +5955,9 @@ PreservedAnalyses llvm::VMProtectPass::run(Module &M, ModuleAnalysisManager &AM)
   for (GOVMTranslator *translator : translators) {
     Function *F = translator->get_function();
     Function *vm_interpreter_func = cloneVmInterpreterForFunction(
-        &M, shared_vm_interpreter_func, F, translator->get_vm_function_key());
+        &M, shared_vm_interpreter_func, F, translator->get_vm_function_key(),
+        translator->get_opcode_dispatch_map(), translator->get_used_opcodes(),
+        translator->get_fusion_specs());
     GOVMModifier *modifier = new GOVMModifier(F, translator->get_gv_value_map(), translator->get_gep_info_map(),
                                                translator->get_blockaddress_info_map(),
                                                translator->get_value_map(),
@@ -5268,9 +5980,11 @@ PreservedAnalyses llvm::VMProtectPass::run(Module &M, ModuleAnalysisManager &AM)
                                                resume_unwind_helper_func,
                                                translator->get_data_seg_size());
     modifier->run();
+    recordVMProtection(F, translator->get_gv_code_seg(), vm_interpreter_func);
     changed = true;
   }
 
+  cleanupVMPFusionHelpers(M);
   normalizeModuleLocalDefaultVisibility(M);
 
   return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();

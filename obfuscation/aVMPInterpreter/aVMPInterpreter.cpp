@@ -38,11 +38,6 @@ static __attribute__((noreturn)) void vmp_report_and_kill(void) {
 #endif
 }
 
-__attribute__((noreturn)) void vmp_resume_unwind(void *exc) {
-	_Unwind_Resume(exc);
-	__builtin_unreachable();
-}
-
 // 判断两个 type_info 是否相等
 static bool is_type_info_equal(const void *type1, const void *type2) {
 	if (type1 == type2) return true;
@@ -300,8 +295,28 @@ static int caught_exception_selector = 0;
 
 #ifdef __cplusplus
 #include <exception>
-static std::exception_ptr current_exception_ptr;
+// Register destruction with the owning thread before its TLS storage is freed.
+static thread_local std::exception_ptr current_exception_ptr;
 #endif
+
+__attribute__((noreturn)) void vmp_resume_unwind(void *exc) {
+#ifdef __cplusplus
+	// The bridge caught the native exception; it is no longer a suspended
+	// _Unwind_Resume frame. Release TLS ownership before rethrowing to the caller.
+	if (current_exception_ptr) {
+		std::exception_ptr pending = current_exception_ptr;
+		current_exception_ptr = nullptr;
+		exception_thrown = 0;
+		exception_ptr = nullptr;
+		exception_selector = 0;
+		caught_exception_ptr = nullptr;
+		caught_exception_selector = 0;
+		std::rethrow_exception(pending);
+	}
+#endif
+	_Unwind_Resume(exc);
+	__builtin_unreachable();
+}
 
 extern uint8_t vmp_debug_enabled;
 
@@ -478,13 +493,14 @@ static uint8_t vm_debug_layout_id;
 // 故按“元组”做记忆化即对递归/重入/每函数克隆全部正确：元组变化（新 BB 或
 // vm_push/restore_call_frame 换 seed）自动失效重算，两个不同上下文绝不会在同一元组上
 // 却需要不同字节。material_valid=key/nonce 对当前元组有效；block_valid=block 对
-// (元组, block_index) 有效。存储类与其它 VM 状态一致（非 TLS，单次调用模型）。
+// (元组, block_index) 有效。导入后与其它 VM 状态一样采用 TLS；缓存失效及离开 VM 时擦除。
 typedef struct {
 	uint64_t fn_key;
 	uint64_t payload_seed;
 	uint64_t chain_seed;
 	uint32_t bb_offset;
 	uint32_t block_index;
+	uint64_t schedule_seed;
 	uint8_t material_valid;
 	uint8_t block_valid;
 	uint32_t key_words[8];
@@ -492,6 +508,22 @@ typedef struct {
 	uint8_t block[64];
 } vm_chacha_cache_t;
 static vm_chacha_cache_t vm_chacha_cache;
+
+static __attribute__((always_inline)) inline void vm_wipe_bytes(void *address, size_t size) {
+	volatile uint8_t *bytes = (volatile uint8_t *)address;
+	for (size_t i = 0; i < size; ++i)
+		bytes[i] = 0;
+}
+
+static __attribute__((always_inline)) inline void vm_clear_decode_caches(void) {
+	vm_wipe_bytes(&vm_chacha_cache, sizeof(vm_chacha_cache));
+	vm_wipe_bytes(&vm_opcode_variant_key, sizeof(vm_opcode_variant_key));
+	vm_wipe_bytes(vm_opcode_decode_map, sizeof(vm_opcode_decode_map));
+	vm_wipe_bytes(&vm_layout_variant_key, sizeof(vm_layout_variant_key));
+	vm_wipe_bytes(&vm_trace_layout_id, sizeof(vm_trace_layout_id));
+	vm_wipe_bytes(&vm_fault_layout_id, sizeof(vm_fault_layout_id));
+	vm_wipe_bytes(&vm_debug_layout_id, sizeof(vm_debug_layout_id));
+}
 
 #define VM_LAYOUT_VARIANT_COUNT 24
 static const uint8_t vm_layout_permutations[VM_LAYOUT_VARIANT_COUNT][4] = {
@@ -522,6 +554,10 @@ static void vm_prepare_layout_variant(void) {
 	if (vm_layout_variant_key == vm_function_key && vm_layout_variant_key != 0) {
 		return;
 	}
+	vm_wipe_bytes(&vm_layout_variant_key, sizeof(vm_layout_variant_key));
+	vm_wipe_bytes(&vm_trace_layout_id, sizeof(vm_trace_layout_id));
+	vm_wipe_bytes(&vm_fault_layout_id, sizeof(vm_fault_layout_id));
+	vm_wipe_bytes(&vm_debug_layout_id, sizeof(vm_debug_layout_id));
 	uint64_t mixed = vm_layout_mix64(vm_function_key ^ 0x8cb92ba72f3d8dd7ULL);
 	vm_trace_layout_id = (uint8_t)(mixed % VM_LAYOUT_VARIANT_COUNT);
 	vm_fault_layout_id = (uint8_t)((mixed >> 8) % VM_LAYOUT_VARIANT_COUNT);
@@ -611,6 +647,9 @@ static int vm_restore_call_frame(void) {
 	vm_function_key = frame->vm_function_key;
 	last_br_from_bb_id = frame->last_br_from_bb_id;
 	current_bb_id = frame->current_bb_id;
+	volatile uint8_t *retired = (volatile uint8_t *)frame;
+	for (size_t i = 0; i < sizeof(*frame); ++i)
+		retired[i] = 0;
 	return 1;
 }
 
@@ -1013,9 +1052,8 @@ static void vm_prepare_opcode_variant(void) {
 		return;
 	}
 
-	for (unsigned i = 0; i <= OP_TOTAL; ++i) {
-		vm_opcode_decode_map[i] = 0;
-	}
+	vm_wipe_bytes(&vm_opcode_variant_key, sizeof(vm_opcode_variant_key));
+	vm_wipe_bytes(vm_opcode_decode_map, sizeof(vm_opcode_decode_map));
 	for (unsigned i = 1; i <= OP_TOTAL; ++i) {
 		vm_opcode_decode_map[i] = (uint8_t)i;
 	}
@@ -1081,11 +1119,8 @@ static uint32_t chacha_rotl32(uint32_t value, unsigned shift) {
 	a += b; d ^= a; d = chacha_rotl32(d, 8); \
 	c += d; b ^= c; b = chacha_rotl32(b, 7)
 
-#if defined(__clang__)
-#define VMP_RUNTIME_CRYPTO_ATTR __attribute__((used,noinline,optnone))
-#else
+// Optimize arithmetic before post CFG protection; noinline keeps helper boundaries.
 #define VMP_RUNTIME_CRYPTO_ATTR __attribute__((used,noinline))
-#endif
 
 static VMP_RUNTIME_CRYPTO_ATTR void chacha20_block(const uint32_t key_words[8], uint32_t counter,
 	                      const uint32_t nonce_words[3], uint8_t out[64]) {
@@ -1172,15 +1207,10 @@ static VMP_RUNTIME_CRYPTO_ATTR uint64_t vmp_schedule_seed(uint64_t function_key,
 	return vm_mix64(mixed);
 }
 
-static VMP_RUNTIME_CRYPTO_ATTR uint32_t vmp_schedule_index(uint64_t function_key, uint64_t payload_seed,
-	                               uint64_t chain_seed, uint32_t bb_offset,
+static VMP_RUNTIME_CRYPTO_ATTR uint32_t vmp_schedule_index(uint64_t seed,
 	                               uint32_t payload_index) {
 	uint32_t block_base = payload_index & ~63U;
-	uint32_t block_index = payload_index >> 6;
 	uint32_t lane = payload_index & 63U;
-	uint64_t seed =
-	    vmp_schedule_seed(function_key, payload_seed, chain_seed, bb_offset,
-	                      block_index);
 	uint32_t add_a = (uint32_t)(seed & 63U);
 	uint32_t add_b = (uint32_t)((seed >> 8) & 63U);
 	uint32_t mul = (uint32_t)((((seed >> 16) & 31U) << 1) | 1U);
@@ -1217,14 +1247,9 @@ static VMP_RUNTIME_CRYPTO_ATTR uint32_t vmp_schedule_index(uint64_t function_key
 	return block_base + (scheduled_lane & 63U);
 }
 
-static VMP_RUNTIME_CRYPTO_ATTR uint8_t vmp_schedule_mask(uint64_t function_key, uint64_t payload_seed,
-	                             uint64_t chain_seed, uint32_t bb_offset,
+static VMP_RUNTIME_CRYPTO_ATTR uint8_t vmp_schedule_mask(uint64_t function_key, uint64_t seed,
 	                             uint32_t payload_index) {
-	uint32_t block_index = payload_index >> 6;
 	uint32_t lane = payload_index & 63U;
-	uint64_t seed =
-	    vmp_schedule_seed(function_key, payload_seed, chain_seed, bb_offset,
-	                      block_index);
 	uint64_t mixed = seed ^
 	                 ((uint64_t)payload_index * 0x9e3779b97f4a7c15ULL) ^
 	                 rotl64(seed ^ function_key, (lane & 31U) + 1U) ^
@@ -1235,14 +1260,16 @@ static VMP_RUNTIME_CRYPTO_ATTR uint8_t vmp_schedule_mask(uint64_t function_key, 
 	                 (mixed >> 56));
 }
 
-static VMP_RUNTIME_CRYPTO_ATTR uint8_t chacha20_byte_at(uint64_t function_key, uint64_t payload_seed,
+static VMP_RUNTIME_CRYPTO_ATTR uint8_t chacha20_byte_at(vm_chacha_cache_t *c, uint64_t function_key, uint64_t payload_seed,
 	                           uint64_t chain_seed, uint32_t bb_offset,
 	                           uint32_t payload_index) {
-	vm_chacha_cache_t *c = &vm_chacha_cache;
 	// KDF 输入元组变了（新 BB / 调用返回换 seed）才重算 key/nonce —— 原本每字节都算。
 	if (!c->material_valid || c->fn_key != function_key ||
 	    c->payload_seed != payload_seed || c->chain_seed != chain_seed ||
 	    c->bb_offset != bb_offset) {
+		// Invalidated caches are already empty; only a live tuple needs retiring.
+		if (c->material_valid || c->block_valid)
+			vm_wipe_bytes(c, sizeof(*c));
 		derive_chacha_material(function_key, payload_seed, chain_seed, bb_offset,
 		                      c->key_words, c->nonce_words);
 		c->fn_key = function_key;
@@ -1252,19 +1279,24 @@ static VMP_RUNTIME_CRYPTO_ATTR uint8_t chacha20_byte_at(uint64_t function_key, u
 		c->material_valid = 1;
 		c->block_valid = 0; // block 依赖 key/nonce，material 变则必须重算
 	}
-	uint32_t scheduled_index =
-	    vmp_schedule_index(function_key, payload_seed, chain_seed, bb_offset,
-	                       payload_index);
-	uint32_t block_index = scheduled_index >> 6;   // == payload_index >> 6
-	uint32_t block_offset = scheduled_index & 63U;
+	uint32_t block_index = payload_index >> 6;
 	// 同一 64B 块被相邻 64 个位置共享 —— 仅当 block_index 变化才跑整块 ChaCha20。
 	if (!c->block_valid || c->block_index != block_index) {
+		if (c->block_valid) {
+			vm_wipe_bytes(c->block, sizeof(c->block));
+			vm_wipe_bytes(&c->block_index, sizeof(c->block_index));
+			vm_wipe_bytes(&c->schedule_seed, sizeof(c->schedule_seed));
+			vm_wipe_bytes(&c->block_valid, sizeof(c->block_valid));
+		}
 		chacha20_block(c->key_words, block_index, c->nonce_words, c->block);
+		// The permutation and mask use the same tuple/block seed for all 64 lanes.
+		c->schedule_seed = vmp_schedule_seed(function_key, payload_seed, chain_seed,
+		                                     bb_offset, block_index);
 		c->block_index = block_index;
 		c->block_valid = 1;
 	}
-	uint8_t mask = vmp_schedule_mask(function_key, payload_seed, chain_seed,
-	                                 bb_offset, payload_index);
+	uint32_t block_offset = vmp_schedule_index(c->schedule_seed, payload_index) & 63U;
+	uint8_t mask = vmp_schedule_mask(function_key, c->schedule_seed, payload_index);
 	uint8_t out = c->block[block_offset] ^ mask;
 	return out;
 }
@@ -1280,6 +1312,24 @@ static uint32_t read_code_u32_raw(void) {
 		res |= (uint32_t)((uint8_t *)code_seg_addr)[ip++] << (8 * i);
 	}
 	return res;
+}
+
+// Stable entry points for LLVM 21's per-method fused opcode bodies.  The
+// decoder and store helpers remain inline in the generated interpreter, while
+// these noinline symbols let the pass import the stateful operations directly.
+extern "C" __attribute__((used, noinline))
+uint64_t vmp_fusion_read_target(void) {
+	return unpack_code(pointer_size);
+}
+
+extern "C" __attribute__((used, noinline))
+uint64_t vmp_fusion_read_value(void) {
+	return get_value();
+}
+
+extern "C" __attribute__((used, noinline))
+void vmp_fusion_write_result(uint64_t offset, uint64_t value, uint32_t size) {
+	pack_store_addr(data_seg_addr + offset, value, (int)size);
 }
 
 #ifdef IS_INLINE_FUNC
@@ -1303,7 +1353,7 @@ uint8_t get_byte_code() {
 		vm_debug_log_u32_stage("get-byte-enter", raw_index, payload_index);
 	}
 	uint8_t tmp = ((uint8_t *)code_seg_addr)[ip++];
-	tmp ^= chacha20_byte_at(vm_function_key, vm_code_state,
+	tmp ^= chacha20_byte_at(&vm_chacha_cache, vm_function_key, vm_code_state,
 	                        vm_block_chain_state, (uint32_t)current_bb_id,
 	                        payload_index);
 	if (payload_index == 0) {
@@ -1586,6 +1636,7 @@ void store_handler() {
 		}
 
 		if (tmp_inline) {
+			vm_wipe_bytes(tmp_inline, var_size);
 			free(tmp_inline);
 		}
 	} else {
@@ -2029,6 +2080,9 @@ void cast_handler() {
 	uint64_t res_value = 0;
 
 	switch (cast_op) {
+		case CAST_TRUNC_I1:
+			res_value = op_value & 1;
+			break;
 		case CAST_TRUNC:
 			res_value = op_value & (((uint64_t)1 << (res_size * 8)) - 1);
 			break;
@@ -2037,7 +2091,9 @@ void cast_handler() {
 			break;
 		case CAST_SEXT: {
 			int64_t sval;
-			if (op_size == 1) {
+			if (op_size == 0) {
+				sval = -(int64_t)(op_value & 1);
+			} else if (op_size == 1) {
 				sval = (int64_t)(int8_t)(uint8_t)op_value;
 			} else if (op_size == 2) {
 				sval = (int64_t)(int16_t)(uint16_t)op_value;
@@ -2105,7 +2161,11 @@ void cast_handler() {
 			break;
 		}
 		case CAST_SITOFP: {
-			int64_t sval = (int64_t)op_value;
+			int64_t sval = op_size == 0 ? -(int64_t)(op_value & 1)
+			               : op_size == 1 ? (int64_t)(int8_t)op_value
+			               : op_size == 2 ? (int64_t)(int16_t)op_value
+			               : op_size == 4 ? (int64_t)(int32_t)op_value
+			               : (int64_t)op_value;
 			if (res_size <= 4) {
 				float fval = (float)sval;
 				res_value = (uint64_t) * (uint32_t*)&fval;
@@ -2351,6 +2411,7 @@ void insertvalue_handler() {
 	}
 
 	if (agg_tmp) {
+		vm_wipe_bytes(agg_tmp, agg_size);
 		free(agg_tmp);
 	}
 }
@@ -2411,16 +2472,16 @@ void extractvalue_handler() {
 
 	// 从 data_seg 中读取聚合操作数的数据
 	// agg_offset 是 data_seg 中的偏移量，offset 是结构体中的偏移量
-	uint8_t *src_addr = agg_src + offset;
-
 	// 读取 value_size 字节的数据，存储到结果位置
 	if (agg_src) {
+		uint8_t *src_addr = agg_src + offset;
 		memcpy((uint8_t*)data_seg_addr + res_offset, src_addr, value_size);
 	} else {
 		memset((uint8_t*)data_seg_addr + res_offset, 0, value_size);
 	}
 
 	if (agg_tmp) {
+		vm_wipe_bytes(agg_tmp, agg_size);
 		free(agg_tmp);
 	}
 }
@@ -2909,7 +2970,7 @@ uint8_t get_opcode() {
 	}
 	uint8_t raw_byte = ((uint8_t *)code_seg_addr)[ip++];
 	uint8_t curr_byte = raw_byte;
-	curr_byte ^= chacha20_byte_at(vm_function_key, vm_code_state,
+	curr_byte ^= chacha20_byte_at(&vm_chacha_cache, vm_function_key, vm_code_state,
 	                              vm_block_chain_state,
 	                              (uint32_t)current_bb_id, payload_index);
 	if (payload_index == 0) {
@@ -2984,20 +3045,17 @@ void vm_interpreter() {
 			uint32_t expected_tag = derive_bb_tag(vm_function_key, (uint32_t)current_bb_id);
 			if (expected_bb_token != 0 && bb_token != expected_bb_token) {
 				vm_dump_fault_context("vm-bb-token-mismatch", bb_token, expected_bb_token);
-				return;
+				goto cleanup;
 			}
 			if (bb_tag != expected_tag) {
 				vm_dump_fault_context("vm-bb-tag-mismatch", bb_tag, expected_tag);
-				return;
+				goto cleanup;
 			}
 			opcode_xorshift32_state = derive_opcode_seed(bb_token);
 			vm_code_state = derive_vm_seed(vm_function_key, bb_token);
 			vm_block_chain_state = derive_chain_seed(vm_function_key, bb_token,
 			                                        (uint32_t)current_bb_id);
-			// 新 BB：KDF 输入元组已变，主动失效 ChaCha 缓存（清晰/DiD；chacha20_byte_at
-			// 内的元组校验才是正确性所依赖的机制，覆盖 BB 内 CALL 返回换 seed 的情形）。
-			vm_chacha_cache.material_valid = 0;
-			vm_chacha_cache.block_valid = 0;
+			vm_wipe_bytes(&vm_chacha_cache, sizeof(vm_chacha_cache));
 			expected_bb_token = 0;
 			is_a_new_bb = 0;
 			vm_debug_log_ip_stage("vm-new-bb-seeds-ready", ip);
@@ -3062,7 +3120,7 @@ void vm_interpreter() {
 				break;
 			case RESUME_OP:
 				resume_handler();
-				return;
+				goto cleanup;
 			case INDIRECTBR_OP:
 				indirectbr_handler();
 				is_a_new_bb = 1;
@@ -3089,8 +3147,7 @@ void vm_interpreter() {
 				fflush(NULL);
 #endif
 				return_handler();
-				return;
-				break;
+				goto cleanup;
 			case Call_OP: {
 				uint64_t packed_funcid = unpack_code(pointer_size);
 				// packed_res format: {type_size(1), type_id(1), offset(pointer_size)}
@@ -3104,9 +3161,10 @@ void vm_interpreter() {
 				int saved_ip = ip;
 				uint64_t saved_opcode_state = opcode_xorshift32_state;
 				uint64_t saved_vmcode_state = vm_code_state;
-				uintptr_t saved_code_seg_addr = code_seg_addr;
+				// Dispatch identity survives relocation of segmented bytecode.
+				uintptr_t saved_dispatch_identity = dispatch_code_seg_addr;
 				if (!vm_push_call_frame()) {
-					return;
+					goto cleanup;
 				}
 				vm_trace_push(VM_TRACE_KIND_CALL, (uint32_t)saved_ip, 0, (uint8_t)exception_thrown,
 				             packed_funcid, (uint64_t)saved_ip, offset, (uint64_t)caught_exception_selector);
@@ -3121,8 +3179,9 @@ void vm_interpreter() {
 				         caught_exception_selector,
 				         (unsigned long long)saved_opcode_state,
 				         (unsigned long long)saved_vmcode_state);
-				dispatch_code_seg_addr = saved_code_seg_addr;
+				dispatch_code_seg_addr = saved_dispatch_identity;
 				// 使用异常捕获包装函数
+				vm_clear_decode_caches();
 				call_handler_with_exception_handling(packed_funcid);
 				vm_trace_push(VM_TRACE_KIND_CALL, (uint32_t)saved_ip, 1, (uint8_t)exception_thrown,
 				             packed_funcid, (uint64_t)saved_ip, offset, (uint64_t)caught_exception_selector);
@@ -3139,8 +3198,11 @@ void vm_interpreter() {
 				         (unsigned long long)opcode_xorshift32_state,
 				         (unsigned long long)vm_code_state);
 				if (!vm_restore_call_frame()) {
-					return;
+					goto cleanup;
 				}
+				// Personality-bearing functions are excluded by VMP eligibility.
+				// A native exception must leave this VM before further bytecode runs.
+				if (exception_thrown) goto cleanup;
 				EH_TRACE("[EH_VM_CALL] restored funcid=%llu restore_ip=%u exception_thrown=%u exception_ptr=%p selector=%d caught_ptr=%p caught_selector=%d opcode_state=0x%016llx vm_state=0x%016llx\n",
 				         (unsigned long long)packed_funcid,
 				         (unsigned)ip,
@@ -3168,19 +3230,22 @@ void vm_interpreter() {
 				uint8_t type_id = get_byte_code();
 				uint64_t offset = unpack_code(pointer_size);
 
-				uintptr_t saved_code_seg_addr = code_seg_addr;
+				// Dispatch identity survives relocation of segmented bytecode.
+				uintptr_t saved_dispatch_identity = dispatch_code_seg_addr;
 				if (!vm_push_call_frame()) {
-					return;
+					goto cleanup;
 				}
 
 				// 调用函数（与 Call_OP 相同）
-				dispatch_code_seg_addr = saved_code_seg_addr;
+				dispatch_code_seg_addr = saved_dispatch_identity;
 				// 使用异常捕获包装函数
+				vm_clear_decode_caches();
 				call_handler_with_exception_handling(packed_funcid);
 
 				if (!vm_restore_call_frame()) {
-					return;
+					goto cleanup;
 				}
+				if (exception_thrown) goto cleanup;
 
 				// CallBr 的分支处理在翻译器中已经生成，这里不需要额外处理
 			}
@@ -3525,11 +3590,13 @@ void vm_interpreter() {
 
 			default:
 				vm_dump_fault_context("unknown-opcode", opcode, current_bb_id);
-				return;
+				goto cleanup;
 				// cannot recognize opcode
 
 		}
 	}
+cleanup:
+	vm_clear_decode_caches();
 }
 
 // Main function removed - VM interpreter should be linked, not executed directly

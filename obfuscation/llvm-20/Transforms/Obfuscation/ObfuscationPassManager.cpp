@@ -84,9 +84,16 @@ EnableStrPerKey("irobf-cse-perkey", cl::init(false), cl::NotHidden,
                 cl::desc("Harden -irobf-cse: derive per-string keys from a hidden "
                          "split pepper via ChaCha8 (no key stored inline)."),
                 cl::ZeroOrMore);
+static cl::opt<bool> EnableCsePhiEdges(
+    "irobf-cse-phi-edges", cl::init(false), cl::NotHidden,
+    cl::desc("Decode direct protected-global PHI inputs on their selected ordinary CFG edges."));
 static cl::opt<bool> EnableStrHardened(
     "irobf-cse-hardened", cl::init(false), cl::NotHidden,
     cl::desc("Opt-in arm64 Android CSE AEAD and post-link code binding."));
+static cl::opt<bool> SegmentedUnsupported("irobf-segmented-data", cl::init(false),
+    cl::desc("Segmented data is available only in LLVM 21."));
+static cl::opt<std::string> SegmentedOutputUnsupported("irobf-segmented-output", cl::init(""),
+    cl::desc("Segmented data is available only in LLVM 21."));
 // bind：把运行期包名（/proc/self/cmdline）哈希折进 pepper；错包名 → 解出乱码
 //       （非分支、无可 patch 的 if）。bind 蕴含 perkey。
 static cl::opt<bool>
@@ -155,6 +162,40 @@ EnableFakeMaps("irobf-fakemaps", cl::init(false), cl::NotHidden,
                cl::desc("Enable IR Fake /proc maps Injection."),
                cl::ZeroOrMore);
 
+static cl::opt<bool> StrictMainEntry(
+    "irobf-main-entry-strict", cl::init(false), cl::NotHidden,
+    cl::desc("Fail if requested main-only detections have no defined main in "
+             "this translation unit; does not enable any detection."));
+
+static bool checkMainOnlyOptions(Module &M) {
+  Function *Main = M.getFunction("main");
+  if (Main && !Main->isDeclaration())
+    return true;
+  const struct {
+    bool Enabled;
+    const char *Flag;
+  } Options[] = {{EnableIdaDetect, "-irobf-idadetect"},
+                 {EnableTimeDetect, "-irobf-timedetect"},
+                 {EnableRootDetect, "-irobf-rootdetect"},
+                 {EnableVmProtectDetect, "-irobf-vmdetect"},
+                 {EnableBanDump, "-irobf-bandump"},
+                 {EnableHideMaps, "-irobf-hidemaps"},
+                 {EnableFakeMaps, "-irobf-fakemaps"}};
+  bool Requested = false;
+  for (const auto &Option : Options) {
+    if (!Option.Enabled)
+      continue;
+    Requested = true;
+    errs() << "[A-LLVM] warning: " << M.getModuleIdentifier() << ": " << Option.Flag
+           << " skipped: no defined main in this translation unit (TU scope)\n";
+  }
+  if (Requested && StrictMainEntry)
+    report_fatal_error(Twine("-irobf-main-entry-strict: ") + M.getModuleIdentifier() +
+                       ": requested main-only detections have no defined main "
+                       "in this translation unit (TU scope)");
+  return false;
+}
+
 // 代码完整性自校验：对 VMP（-irobf-vmp）产出的每函数字节码 blob（gv_code_seg_<fn>）
 // 注入加载期哈希校验，检测到篡改即终止。只在有被虚拟化函数时生效，否则 no-op。
 static cl::opt<bool>
@@ -162,6 +203,14 @@ EnableSelfCheck("irobf-selfcheck", cl::init(false), cl::NotHidden,
                 cl::desc("Enable IR Self Integrity Check Injection "
                          "(verifies VMP bytecode blobs; requires -irobf-vmp)."),
                 cl::ZeroOrMore);
+
+static cl::opt<bool>
+EnableSelfCheckEntry("irobf-selfcheck-entry", cl::init(false), cl::NotHidden,
+                     cl::desc("Recheck the current VMP bytecode at each entry "
+                              "(requires -irobf-selfcheck and -irobf-vmp)."),
+                     cl::ZeroOrMore);
+
+bool llvm::isSelfCheckEntryEnabled() { return EnableSelfCheckEntry; }
 
 // 阶段 2 VMP（函数级虚拟化）。被虚拟化的函数通过注解（ndkp.vmp / "vmp"）或
 // -irobf-vm_functions= 指定；VMP 要求 -frtti -fno-exceptions（见 include/ndkp.h）。
@@ -207,6 +256,7 @@ bool llvm::isVMProtectEnabled() { return EnableVMProtect; }
 // bind 蕴含 perkey：开启包名绑定即启用 ChaCha8 派生密钥路径。
 bool llvm::isCsePerKeyEnabled() { return EnableStrPerKey || EnableStrBind || EnableStrHardened; }
 bool llvm::isCseHardenedEnabled() { return EnableStrHardened; }
+bool llvm::isCsePhiEdgesEnabled() { return EnableCsePhiEdges; }
 bool llvm::isCseBindEnabled() { return EnableStrBind; }
 std::string llvm::getCseBindPackage() { return StrBindPackage; }
 
@@ -283,13 +333,14 @@ uint64_t llvm::getCertBindHi() {
 }
 
 bool llvm::isIRObfuscationEnabled() {
-  return EnableIRObfuscation || EnableIndirectBr || EnableIndirectCall ||
+  return SegmentedUnsupported || !SegmentedOutputUnsupported.empty() || EnableIRObfuscation || EnableIndirectBr || EnableIndirectCall ||
          EnableIndirectGV || EnableIRFlattening || EnableIRStringEncryption ||
          EnableStrPerKey || EnableStrBind || EnableStrHardened ||
          EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
          EnableVMProtect || EnableIdaDetect || EnableTimeDetect ||
          EnableRootDetect || EnableVmProtectDetect || EnableBanDump ||
-         EnableHideMaps || EnableFakeMaps || EnableSelfCheck || EnableCertBind;
+         EnableHideMaps || EnableFakeMaps || EnableSelfCheck ||
+         EnableSelfCheckEntry || EnableCertBind;
 }
 
 // 在所有 pass 之后改名；FLA、间接调用和 VMP 在执行期间依赖 .AProtect 段前缀。
@@ -392,19 +443,26 @@ struct ObfuscationPassManager : public ModulePass {
   }
 
   bool runOnModule(Module &M) override {
+    const bool HasMain = checkMainOnlyOptions(M);
+    if (SegmentedUnsupported || !SegmentedOutputUnsupported.empty())
+      report_fatal_error("segmented-data options require LLVM 21");
     bool hasObf = EnableIndirectBr || EnableIndirectCall || EnableIndirectGV ||
                   EnableIRFlattening || EnableIRStringEncryption ||
                   EnableStrPerKey || EnableStrBind || EnableStrHardened || EnableStrHardened ||
                   EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
-                  EnableVMProtect || EnableIdaDetect || EnableTimeDetect ||
-                  EnableRootDetect || EnableVmProtectDetect || EnableBanDump ||
-                  EnableHideMaps || EnableFakeMaps || EnableSelfCheck ||
+                  EnableVMProtect ||
+                  (HasMain && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
+                               EnableVmProtectDetect || EnableBanDump || EnableHideMaps || EnableFakeMaps)) ||
+                  EnableSelfCheck || EnableSelfCheckEntry ||
                   EnableCertBind;
     if (hasObf)
       EnableIRObfuscation = true;
 
     if (!EnableIRObfuscation)
       return run(M);
+
+    if (EnableSelfCheckEntry && (!EnableSelfCheck || !EnableVMProtect))
+      report_fatal_error("-irobf-selfcheck-entry requires -irobf-selfcheck and -irobf-vmp");
 
     if (EnableStrHardened) {
       const Triple T(M.getTargetTriple());
@@ -414,9 +472,11 @@ struct ObfuscationPassManager : public ModulePass {
         report_fatal_error("-irobf-cse-hardened requires Android arm64");
     }
     if (Function *Helper = M.getFunction("ndkp_cse_decode_region_v1"))
-      if (!Helper->isDeclaration())
-        report_fatal_error("compile ndkp_cse_runtime.cpp separately without "
-                           "obfuscation flags and with -fno-lto");
+      if (!Helper->isDeclaration() &&
+          (!EnableVMProtect || EnableIRStringEncryption || EnableStrPerKey ||
+           EnableStrBind || EnableStrHardened || EnableCertBind))
+        report_fatal_error("compile ndkp_cse_runtime.cpp separately with -fno-lto; "
+                           "only crypto-core VMP without CSE/cert-bind is allowed");
 
     if (EnableCertBind) {
       if (Function *Helper = M.getFunction("ndkp_certbind_mix"))
@@ -442,6 +502,11 @@ struct ObfuscationPassManager : public ModulePass {
       if (EnableIndirectBr)              errs() << "  + IndirectBranch\n";
     }
 
+    // The early side-effect markers have preserved calls through optimization.
+    // Remove them before VMP translates the body; CSE installs the real guards.
+    if (EnableStrHardened)
+      removeCseRecheckMarkers(M);
+
     // VMP 最先：在常量/字符串/CFG pass 改写 IR 之前，对干净 IR 做虚拟化；其产物
     // （vm_interpreter / *_original / vm_*_seg）被后续 pass 按名跳过。
     if (EnableVMProtect)
@@ -463,19 +528,19 @@ struct ObfuscationPassManager : public ModulePass {
     if (EnableIndirectBr || Options->indBrOpt()->isEnabled())
       add(llvm::createIndirectBranchPass(Options.get()));
 
-    if (EnableIdaDetect)
+    if (HasMain && EnableIdaDetect)
       add(llvm::createIdaDetectPass());
-    if (EnableTimeDetect)
+    if (HasMain && EnableTimeDetect)
       add(llvm::createTimeDetectPass());
-    if (EnableRootDetect)
+    if (HasMain && EnableRootDetect)
       add(llvm::createRootDetectPass());
-    if (EnableVmProtectDetect)
+    if (HasMain && EnableVmProtectDetect)
       add(llvm::createVmProtectDetectPass());
-    if (EnableBanDump)
+    if (HasMain && EnableBanDump)
       add(llvm::createBanDumpPass());
-    if (EnableHideMaps)
+    if (HasMain && EnableHideMaps)
       add(llvm::createHideMapsPass());
-    if (EnableFakeMaps)
+    if (HasMain && EnableFakeMaps)
       add(llvm::createFakeMapsPass());
 
     // 自校验最后：读取 VMP 产出的 gv_code_seg_<fn> 最终字节，注入加载期完整性校验。
@@ -483,9 +548,8 @@ struct ObfuscationPassManager : public ModulePass {
     if (EnableSelfCheck)
       add(llvm::createSelfCheckPass());
 
-    // 证书绑定的 VMP 密钥折入必须排在 SelfCheck 之后：SelfCheck 用 isa<ConstantInt>
-    // 命中入口桩密钥常量存，若 CertBind 先跑把值改成非常量会令 SelfCheck 静默漏掉。
-    // CertBind 按 !ndkp.vmpkey.entry 标记命中、包裹当前值，故与 SelfCheck 顺序无关地叠加。
+    // 两种密钥折入都按 !ndkp.vmpkey.entry 标记命中；整数混淆后仍能包裹当前值。
+    // 保留 SelfCheck → CertBind 的既有顺序。
     if (EnableCertBind)
       add(llvm::createCertBindPass());
 

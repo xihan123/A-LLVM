@@ -26,6 +26,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ndk", type=Path, required=True)
     parser.add_argument("--clang", type=Path)
+    parser.add_argument("--runtime-vmp", action="store_true", help="virtualize and verify runtime key derivation and authenticated open (LLVM 21)")
     parser.add_argument("--serial")
     parser.add_argument("--compile-only", action="store_true", help="cross-build and verify ELF artifacts without adb")
     parser.add_argument("--work-dir", type=Path, help="retain local artifacts for inspection")
@@ -36,6 +37,10 @@ def main():
     ext = ".exe" if os.name == "nt" else ""
     prebuilt = args.ndk.resolve() / "toolchains/llvm/prebuilt" / host
     clang = args.clang.resolve() if args.clang else prebuilt / f"bin/clang{ext}"
+    version = re.search(r"\bclang version (\d+)\.", run(clang, "--version").stdout)
+    if not version:
+        raise RuntimeError("cannot determine Clang major version")
+    llvm_major = int(version[1])
     resource = max((prebuilt / "lib/clang").iterdir(), key=lambda p: int(p.name))
     common = ["--target=aarch64-linux-android21", f"--sysroot={prebuilt / 'sysroot'}",
               "-resource-dir", resource, f"-B{prebuilt / 'bin'}", "-std=c++17", "-fPIC"]
@@ -56,15 +61,43 @@ def main():
                 source / "loader.cpp", "-ldl", "-o", out / "loader")
             device("push", out / "loader", remote + "/loader")
             device("shell", "chmod", "700", remote + "/loader")
-            run(clang, *common, "-O2", "-fno-lto", "-fno-exceptions", "-Wall", "-Wextra", "-Werror",
-                "-c", ROOT / "runtime/ndkp_cse_runtime.cpp", "-o", out / "runtime.o")
+            runtime_flags = ["-fno-lto", "-fno-exceptions", "-Wall", "-Wextra", "-Werror"]
+            if args.runtime_vmp:
+                vmp_flags = ["-O1", "-frtti", "-fno-vectorize", "-fno-slp-vectorize", "-fno-unroll-loops",
+                             "-DNDKP_CSE_VMP", "-mllvm", "-irobf-vmp", "-mllvm", "-irobf-vmp-strict",
+                             "-mllvm", "-irobf-vmp-memops", "-mllvm", "-irobf-selfcheck",
+                             "-mllvm", "-irobf-selfcheck-entry"]
+                raw, final = out / "runtime.raw.ll", out / "runtime.ll"
+                run(clang, *common, *runtime_flags, *vmp_flags, "-S", "-emit-llvm",
+                    ROOT / "runtime/ndkp_cse_runtime.cpp", "-o", raw)
+                run(clang, *common, "-Oz", "-mllvm", "-irobf-vmp-post", "-S", "-emit-llvm", raw, "-o", final)
+                original, hardened = raw.read_text(), final.read_text()
+                names = re.findall(r'^define [^\n]*@(_ZN8ndkp_cse\w+)\([^\n]*!ndkp.vmp.protected', hardened, re.M)
+                assert len(names) == 2 and "ndkp_selfcheck_one" in hardened, names
+                code = r'^@gv_code_seg_\w+ = .*? c"([^"\n]+)"'
+                assert re.findall(code, original, re.M) == re.findall(code, hardened, re.M)
+                assert "ndkp.vmp.post" in hardened and "ndkp_certbind_mix" not in hardened
+                run(clang, *common, *runtime_flags, "-Oz", "-Xclang", "-disable-llvm-passes",
+                    "-c", final, "-o", out / "runtime.o")
+                print("[runtime-vmp] key derivation/authenticated open; bytecode unchanged; selfcheck and post enabled", flush=True)
+                run(clang, *common, "--driver-mode=g++", "-O2", "-static-libstdc++", "-I", ROOT / "runtime",
+                    source / "runtime_crypto_driver.cpp", out / "runtime.o", "-ldl", "-o", out / "differential")
+                device("push", out / "differential", remote + "/differential")
+                device("shell", "chmod", "700", remote + "/differential")
+                print(device("shell", remote + "/differential").stdout.strip(), flush=True)
+            else:
+                run(clang, *common, "-O2", *runtime_flags,
+                    "-c", ROOT / "runtime/ndkp_cse_runtime.cpp", "-o", out / "runtime.o")
             for test, file, extra in (
                 ("regions", source / "region_test.cpp", [out / "runtime.o", "-ldl"]),
+                ("sha256", source / "sha256_driver.cpp", []),
+                ("vm-decoder", source.parent / "vmp/crypto_cache_driver.cpp",
+                 ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]),
                 ("raw-exit", ROOT / "tests/anti-tamper/raw_exit.c",
                  ["-Wl,--wrap=getpid,--wrap=kill,--wrap=tgkill,--wrap=raise,--wrap=syscall"]),
             ):
                 profile = common if test == "regions" else [flag for flag in common if flag != "-std=c++17"]
-                cxx = ["--driver-mode=g++", "-static-libstdc++"] if test == "regions" else []
+                cxx = ["--driver-mode=g++", "-static-libstdc++"] if test != "raw-exit" else []
                 run(clang, *profile, *cxx, "-O2", "-I", ROOT / "runtime", file, *extra, "-o", out / test)
                 device("push", out / test, remote + "/" + test)
                 device("shell", "chmod", "700", remote + "/" + test)
@@ -93,6 +126,29 @@ def main():
                 guard = re.search(r"define private void @ndkp_cse_module_decode.*?^}", ir, re.M | re.S)
                 if not guard or guard[0].count("load volatile") != 5 or 'section ".text.ndkp.cse.regions"' not in ir:
                     raise RuntimeError("missing module guard or authenticated region table")
+                lazy = re.search(r"^define [^\n]*@get_lazy_secret\(.*?^}", ir, re.M | re.S)[0]
+                if llvm_major >= 21:
+                    shared = re.findall(r"^define private void @ndkp_decrypt_string_hardened\(ptr (%[\w.]+), ptr (%[\w.]+), ptr (%[\w.]+)\).*?^}", ir, re.M | re.S)
+                    assert len(shared) == 1 and not re.search(r"^define [^\n]*@ndkp_decrypt_string_[0-9a-f]+\(", ir, re.M)
+                    helper = re.search(r"^define private void @ndkp_decrypt_string_hardened\(.*?^}", ir, re.M | re.S)[0]
+                    destination, state, region = shared[0]
+                    assert re.search(r"cmpxchg ptr " + re.escape(state) + r", i32 0, i32 1 acquire monotonic", helper)
+                    assert re.search(r"store atomic i32 2, ptr " + re.escape(state) + r" release", helper)
+                    assert "call void @ndkp_cse_module_decode(ptr " + destination + ", ptr " + region + ")" in helper
+                    calls = re.findall(r"call void @ndkp_decrypt_string_hardened\(ptr @(dec[\w.$]+), ptr @(dec_status_[\w.$]+),", lazy)
+                    assert len(calls) == 1 and calls[0][1] == "dec_status_" + calls[0][0][3:], lazy
+                else:
+                    assert llvm_major == 20, llvm_major
+                    helpers = {}
+                    for match in re.finditer(r"^define private void @(ndkp_decrypt_string_[0-9a-f]+)\(ptr (%[\w.]+), ptr %[\w.]+\).*?^}", ir, re.M | re.S):
+                        helper = match[0]
+                        state = re.search(r"cmpxchg ptr @(dec_status_[\w.$]+), i32 0, i32 1 acquire monotonic", helper)
+                        assert state, helper
+                        assert "store atomic i32 2, ptr @" + state[1] + " release" in helper
+                        assert "call void @ndkp_cse_module_decode(ptr " + match[2] + ", ptr " in helper
+                        helpers[match[1]] = state[1]
+                    calls = re.findall(r"call void @(ndkp_decrypt_string_[0-9a-f]+)\(ptr @(dec[\w.$]+),", lazy)
+                    assert len(calls) == 1 and helpers.get(calls[0][0]) == "dec_status_" + calls[0][1][3:], lazy
 
             def execute(path, success, name=None):
                 if args.compile_only:

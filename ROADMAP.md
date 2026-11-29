@@ -2,13 +2,36 @@
 
 `[x]` 已完成，`[~]` 已实现但未完成端到端验证，`[ ]` 未开始。
 
-状态核对：2026-10-15。本轮稳定性修复的环境、结果及未覆盖项见 [验证记录](./tests/VALIDATION.md)；历史 CI 成功不代表当前工作区修复已通过 CI。
+LLVM 21 的多组 VM 指令融合、首批 handler/操作数布局变体，以及 M3 的 p26 退休控制帧、p27 持久解释器缓存、p28 堆内联常量三批回收已完成本地专项与样例验证。p29 QSEG 显式敏感 native 借用与 p30 scoped CSE region 首批也已通过独立签名 fixture 和旧路径回归；p30 的默认关闭独立样例 probe 已完成真实主/worker 验证。随后进入共享库完整性和 AArch64 机器码保护。当前改动与验收范围见 [p32 记录](./docs/P32_CANDIDATE.md)。
+
+下面各阶段为历史记录，具体环境和验证范围见 [验证记录](./tests/VALIDATION.md)。
+
+## 当前状态：p30 / M3 scoped CSE region
+
+- [x] p30 为 LLVM 21 增加默认关闭的 `-irobf-cse-scoped` 与 `NDKP_CSE_SCOPED` 双重启用。原始 nounwind、直接不可变 byte/UTF-16 literal、普通返回的函数通过五字段 guard 与认证 RX region，每次调用独立认证并 RO 发布，普通返回前反序全页擦除、真实 munmap，lease 退休为 state2。未注解同 literal 保持静态 DecGV/once。局部指针存储/逃逸、非 inbounds GEP、对齐超过 4096、EH/非局部出口、业务 VMP/post 和 segmentedData 均拒绝；独立 crypto runtime 的两个 strict VMP 入口与真实 post 保持原链。详见 [生命周期与复现](./runtime/CSE_HARDENED.md#函数作用域明文p30llvm-21可选)。
+- [x] p30 正式 `work/m3-cse-scoped-p30/scoped-fixture-3/` 已通过 O0/O2 native/bound 编链、24 个 IR 拒绝例、实际 C++ 65536 字节对齐拒绝例和两个 return block。OnePlus 7 / GM1901 / API37 / ARM64 / 4 KiB 的 22 个设备 case 全部符合预期，包括五个合法签名 APK、真实全页/RO/unmap 观察与四个遗漏清理的缺陷控制。冻结 p29 为 `81337e0c3d8b7707e2cc600751eb9900d4250a0c`；实际执行绑定 compiler-freeze-3 和 fixture-freeze-4，compiler-freeze-2 仅为 snapshot，失败目录 1/2 及原始日志保留。普通 CSE runtime、descriptor 和 recheck 回归通过。
+- [x] p30 新增默认关闭的独立 `libcore_cse.so` probe，保留原算法、host 检查和 39 项断言。启用/恢复时 main/worker 各 39 PASS 且 probe 返回 0，禁用时均 inactive、无 probe；安装 APK hash 一致、scope 不变、末态 enabled。[样例回执](./dex2c/samples/core-hardening/README.md#p30-scoped-cse-probe) 与专项观察分开记录。清理保证仅覆盖 scoped 映射/lease；无新性能测量、物理 16 KiB/API26或29真机/Linux/完整业务覆盖声明，`NDKP_APK_VERIFY` 未启用。
+
+- [x] p29 通过隐藏的 sensitive acquire/release 借用既有认证 QSEG 资源，使用独立只读映射。非零引用期间允许重入和并发，最后一次配对敏感释放立即擦除全部页取整字节并真实 munmap，不进入普通 1 MiB LRU；普通 get/pinned 无法延长该敏感映射的寿命，stats 仍只计普通缓存。该批生产只修改 QSEG runtime/header，编译器、CSE region、IR/回执协议及原样例算法和配置不变。OnePlus 7 / API37 / ARM64 / 4 KiB 的签名 native fixture 10 例全部通过，含原样/全页观察正例、拒写与配对/认证/ENOMEM/观察器控制；专项 host 12 项普通/`-O`、QSEG 全套 236 项、旧 lifetime O0/O2、未改样例主/worker 各 39 项及禁用/恢复通过。冻结 p28 基线为 `4715d680b1e4c1efd041ffd595828533be2263b0`，正式证据为 `work/m3-scoped-p29/sol/scoped-fixture-final/` 与 `sol/scoped-device/`，历史 [CI 44949515082](https://github.com/xihan123/A-LLVM/actions/runs/44949515082) 已成功。旧样例不执行新 API；清理保证只覆盖敏感映射，p29 未包含 CSE region scoped 接线、任意 native unwind、业务宿主及新性能评估。
+
+- [x] p28 在 `store`、`insertvalue`、`extractvalue` 最后消费后、`free` 前，按原 `malloc` 长度用 volatile 字节循环擦除 owned 内联常量缓冲；borrowed `data_seg` 保持有效。专用 `noinline optnone` IR 的首 inline payload 以真实编译日志核验后，限定 XOR 成合法非零 VM 输入。O0/O2 真 post 的四个 pristine 和两个 observed 二进制均退出 0；观察分支各六行覆盖 17/24/31 字节与分配失败，释放前残留为 0、guard 完整、业务及后续 marker 正确。冻结 p27 两个负例均退出 60，完整 17/24/31 字节残留且输出仍正确。六个 pristine clone 的 12 个 owned 分配点完成原长度、消费→擦除→合并 free 静态核对，pristine/observed 两组对象到已执行二进制各匹配 31,346 条非重定位 ARM64 指令。这不表示 emitter 新增非零聚合支持，`malloc(0)` 仅静态核对。未改样例主/worker 各 39 项、禁用 inactive 和恢复通过。冻结 p27 对照为 `117ef36e16a13295ec8277ed9682f1f5de775364`，证据在 `work/m3-inline-wipe-p28/`，该批补丁集为 `p28`；无本批新增性能测量。
+- [x] p27 在 native 分发前、正常/原生异常退出及失效点擦除 ChaCha、opcode 解码表和调试布局缓存；块替换保留有效 key/nonce，命中路径不变。最终六模式设备验证通过，含 O2 protected 的真实 post；冻结 p26 两个动态负例退出 50、残留位均为 102。未插观察器的 raw/post 保留 152 字节 ChaCha 和 48 字节其余缓存清理，真实对象到 APK 内库的代码绑定已核对。未改样例主/worker 各 39 项、禁用失败和恢复通过，22 个非 README 源文件未改。LLVM 21 融合 continuation 同时改为取真实标量 handler 的出口状态。证据在 `work/m3-cache-wipe-p27/`；冻结 p26 对照为 `baseline-manifest.json`，该批补丁集为 `p27`。
+- [x] p26 在完整恢复调用者状态后，以 volatile 字节循环清零完整退休控制帧，包括 padding。真实 TLS 槽观察覆盖正常、原生异常、嵌套活跃帧与八线程；O0/O2 六种设备组合通过，含 O2 protected 的真实 post；p25 两个动态负例均退出 38。未改样例完成主/worker 各 39 项、禁用失败和恢复通过；真实对象到 APK 内恢复函数代码绑定已核对，22 个非 README 源文件未改。证据在 `work/m3-frame-wipe-p26/validation-report.json`。
+- [x] 共用调用帧测试对实际 Clang 21 启用擦除观察、post 及其 O0 switch 结构断言；Clang 20 保留条件链分发器。实际 LLVM 20 默认六模式编链通过，TLS、无快照 malloc/free、入口复验与 callee 门禁保留；LLVM 20 未移植退休帧擦除。
+- [x] p23 每函数最多四组整数融合、p24 dex2c 纯整数区段标量化保持生效。p25 在每组编译期独立选择原生运算或同宽 carry/borrow 循环，并选择 target 在前三个值之前或之后的布局；每组最多替换首个 add/sub，沿用系统随机源，无新增启用开关。
+- [x] `tests/vmp/fusion.py --variant-coverage` 的 14 个候选和一个冻结 p24 基线全部通过 ARM64 设备参考差分；16 组覆盖 60 种有效 handler/布局组合。raw/post 的真实字段消费顺序和计算结构相同，专项总字节码均为 1585 字节；固定 64 位 add/xor 的四组合已从真实对象核到最终 SO 的原生运算或 carry 循环。
+- [x] p25 的仓库内 [core-hardening 示例](./dex2c/samples/core-hardening/README.md) 两个未改 Java 方法各有四组融合，raw/post 各保留一个 carry/borrow 循环；字节码为 4158/1351 字节。同模块 native 为四组、一个循环、363 字节。真实对象、链接库和封装库的代码对应已核对，最终签名 APK 的两项关键方法静态检查通过。
+- [x] p25 在 OnePlus 7 / API 37 / ARM64 / 4 KiB / LSPosed 2.2.1 API 102 上主/worker 各 39 项通过，禁用模块后两进程明确失败，恢复后再次通过；安装包哈希与冻结候选一致。证据在本地 `work/m2-variants-p25/validation-report.json`；样例算法、断言、配置及 22 个非 README 源文件未改。
+- [x] 固定产物和冻结 driver 完成五轮交错复测，八项 checksum 一致；审查后新增两项高位可见向量，在原 15 份 SO 上追加语义复验全部通过。i64 H1/L0 的典型、64 轮 carry/borrow 输入中位数为 4.270/4.167/4.184 微秒，p24 为 3.203/3.211/3.224 微秒；同布局 H0 也有 4.136/4.144/4.075 微秒。整段 VM 粗计时未绑核或锁频，差异不能全部归于新增算法。
+- [ ] 完整 QDReadHook 业务覆盖、发布预算与性能验收仍待单独完成。本轮保持每组最多一个 add/sub 变体，不扩大指令族；dex2c/native SO 相对 p24 为 267048→268056 / 31456→31544 字节，无整体体积或性能收益结论。
+
+规划保留 p22 基线，p25 实现以 `b9c71b7` 的 p24 为冻结对照，p26 首批以 `3133e358` 的 p25 代码树为冻结对照，p27 以 `4e689504` 的 p26 为冻结对照，p28 以 `117ef36e` 的 p27 为冻结对照，p29 以 `4715d680` 的 p28 为冻结对照，p30 以 `81337e0c` 的 p29 为冻结对照。M1、M2 本批范围及 M3 退休控制帧、持久缓存、堆内联常量三批与 QSEG/CSE 敏感借用首批的本地验证已完成；局部 crypto 状态回收、共享库完整性和后端阶段仍待实施。
 
 ## 阶段 0 — 骨架
 
 - [x] 仓库结构、`config/`（`channels.json` / `patchset.env`）
 - [x] 版本发现 `discover_ndk.py`（分通道、按 Host 出构建矩阵、按 tag 出聚合发布矩阵、资产完整性去重）
-- [x] 上游基线定位 `locate_llvm.py`（读 `clang_source_info.md` 的 Base revision，取不到即失败；不宣称包含 Android 下游补丁）
+- [x] 上游基线定位 `locate_llvm.py`（读 `clang_source_info.md` 的 Base revision，取不到即失败；不包含 Android 下游补丁）
 - [x] 元数据 `make_release_meta.py`（`Ndkp.*` + build/patch JSON + `LICENSES/`）
 - [x] 覆盖脚本 `apply_overlay.sh` / `overlay_ndk.sh`
 - [x] 工作流 `discover.yml` / `build.yml` / `patch-check.yml`
@@ -78,17 +101,12 @@
 
 ## 当前优先事项
 
-按优先级排列：
-
-1. 等待并检查当前 p1 的 Linux/Windows Actions 结果：r30 LLVM 21 两组构建已启动，链接见 [验证记录](./tests/VALIDATION.md)。本地 Windows r29 LLVM 21 构建及设备回归已通过。
-2. LLVM 20 对应 r29-beta1（`20.0.0 / r547379`），实际 Base revision 为 `f142f8afe21bceb00fb495468aa0b5043e98c419`。补丁检查已通过，Linux/Windows 完整构建与回归已启动。双目录内容一致不等于双版本都已验证。
-3. 新增宿主字符串生命周期、常量/证书往返，以及 VMP 样本编链已接入 `build.yml`；Android 设备测试仍需显式运行，发布前按 [验证记录](./tests/VALIDATION.md) 复测。
-4. 注解独立开启 pass / annotation-only 模式暂缓；保持现有 opt-in 开关行为。完成稳定性门槛后再推进性能/体积基准、其他 ABI 解释器及后端扩展。
-5. 构建加速按 [预构建复用计划](./BUILD_ACCELERATION_PLAN.md) 推进：先实现增量 overlay 同步，再验证 Linux/Windows 快照恢复；准备检查已完成，流水线尚未修改。
+1. M1 多组融合与 M2 首批 handler/布局变体已在未改 Java/native 样例上完成本地验证；保持当前选择上限，完整业务覆盖与性能预算另行验收。
+2. p29 QSEG 与 p30 scoped CSE 借用首批已完成本地验证；后续 crypto 状态清理与共享库完整性改动已纳入 [p32](./docs/P32_CANDIDATE.md)。当前补丁集设备验收、AArch64 后端保护和完整业务覆盖仍待完成。构建加速仍有独立的 [预构建复用计划](./BUILD_ACCELERATION_PLAN.md)。
 
 ## 发版前必做
 
-以下完成项记录历史流水线；本轮 p1 仍需完成上述当前优先事项 1–3。
+以下完成项记录历史流水线。当前候选产物按 [贡献指南](./CONTRIBUTING.md) 要求重新完成相关构建、验证和发布门槛。
 
 - [x] 跑一次 `patch-check.yml`（`mode=build` / AArch64+ARM+X86），验证 overlay、四 ABI、构建系统与字符串测试全绿
 - [x] Linux `mode=build` 全量（四 ABI）端到端跑通一次
