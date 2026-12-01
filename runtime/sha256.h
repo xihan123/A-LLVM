@@ -232,6 +232,36 @@ inline void sha256_sensitive(const uint8_t* msg, size_t len, uint8_t out[32]) {
     sha256_sensitive_parts(parts, len, out);
 }
 
+
+// RFC 2104 / FIPS 198-1 HMAC-SHA256. Keys longer than the 64-byte block are hashed
+// first, shorter keys are zero-padded. Both pad passes reuse the segmented one-shot
+// core, so no streaming state and no scratch buffer are needed. Used by the optional
+// HMAC self-check (-irobf-selfcheck-hmac): the build-time tag and the load-time
+// recomputation both call this, so they only agree when blob and key are unchanged.
+// Verified against RFC 4231 test vector 2 in the host self-test (tests/anti-tamper).
+#if defined(NDKP_CSE_VMP)
+__attribute__((noinline))
+#endif
+inline void hmac_sha256(const uint8_t* key, size_t kn, const uint8_t* msg, size_t n, uint8_t out[32]) {
+    uint8_t k[64] = {0}, ipad[64], opad[64], inner[32];
+    if (kn > 64) {
+        sha256_sensitive(key, kn, k);
+    } else {
+        for (size_t i = 0; i < kn; ++i) k[i] = key[i];
+    }
+    for (unsigned i = 0; i < 64; ++i) {
+        ipad[i] = static_cast<uint8_t>(k[i] ^ 0x36);
+        opad[i] = static_cast<uint8_t>(k[i] ^ 0x5c);
+    }
+    const detail::Sha256Parts in = {{ipad, msg, nullptr}, {64, n, 0}};
+    sha256_sensitive_parts(in, 64 + n, inner);
+    const detail::Sha256Parts ou = {{opad, inner, nullptr}, {64, 32, 0}};
+    sha256_sensitive_parts(ou, 64 + 32, out);
+    detail::wipe_state(k, sizeof k);
+    detail::wipe_state(ipad, sizeof ipad);
+    detail::wipe_state(opad, sizeof opad);
+    detail::wipe_state(inner, sizeof inner);
+}
 }  // namespace sha2
 }  // namespace stringarmor
 

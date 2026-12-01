@@ -10,8 +10,10 @@
 #include "llvm/Transforms/Obfuscation/DetectUtils.h"
 #include "llvm/Transforms/Obfuscation/ObfuscationPassManager.h"
 #include "llvm/IR/InlineAsm.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 
 #define DEBUG_TYPE "detectutils"
 
@@ -357,7 +359,7 @@ Function* DetectUtils::createThreadFunc(Module &M, Function *checkFunc, const De
     PointerType *CharPtrTy = PointerType::get(Ctx, 0);
     
     // 创建线程函数
-    FunctionType *ThreadFuncTy = FunctionType::get(VoidTy, {CharPtrTy}, false);
+    FunctionType *ThreadFuncTy = FunctionType::get(CharPtrTy, {CharPtrTy}, false);
     Function *ThreadFunc = Function::Create(
         ThreadFuncTy,
         GlobalValue::InternalLinkage,
@@ -373,7 +375,7 @@ Function* DetectUtils::createThreadFunc(Module &M, Function *checkFunc, const De
     
     // 调用检测函数
     ThreadBuilder.CreateCall(checkFunc);
-    ThreadBuilder.CreateRetVoid();
+    ThreadBuilder.CreateRet(ConstantPointerNull::get(CharPtrTy));
     
     // 创建启动线程函数
     FunctionType *FuncTy = FunctionType::get(VoidTy, {}, false);
@@ -440,7 +442,8 @@ Function* DetectUtils::createThreadFunc(Module &M, Function *checkFunc, const De
     }
     
     // 创建pthread线程
-    Type *PthreadTy = StructType::create(Ctx, "pthread_t");
+    // Android/Linux pthread_t occupies one target word, not an opaque struct.
+    Type *PthreadTy = M.getDataLayout().getIntPtrType(Ctx);
     Value *Thread = Builder.CreateAlloca(PthreadTy, nullptr, "thread");
     
     FunctionCallee PthreadCreateFunc = M.getOrInsertFunction(
@@ -642,282 +645,145 @@ bool DetectUtils::injectToMain(Module &M, Function *checkFunc, const DetectOptio
     return true;
 }
 
-Function* DetectUtils::createPtraceSelfAttachFunc(Module &M, Function *reportFunc) {
+//===----------------------------------------------------------------------===//
+// 入口注入策略：main / ELF ctor(.init_array) / JNI_OnLoad
+//
+// 背景：检测 pass 原先只支持"插入 main 入口"，对 Android .so（JNI 库、无 main）
+// 全部静默失效。这里把入口选择抽出来，.so 上退回 ELF 构造器，加载期即生效。
+//===----------------------------------------------------------------------===//
+
+static cl::opt<std::string> DetectEntryModeOpt(
+    "irobf-detect-entry", cl::init("auto"), cl::NotHidden,
+    cl::desc("Entry point for anti-analysis detections: "
+             "auto|main|ctor|jni (auto: main when defined, else ELF ctor)."),
+    cl::ZeroOrMore);
+
+// 构造器优先级 104：避开 SelfCheck(101/102)、CertBind(101)、CSE(102/103) 的占用。
+static const int DetectCtorPriority = 104;
+
+enum class DetectEntryMode { Auto, Main, Ctor, JNILoad };
+
+static DetectEntryMode detectEntryMode() {
+    const std::string Mode = DetectEntryModeOpt;
+    if (Mode == "auto") return DetectEntryMode::Auto;
+    if (Mode == "main") return DetectEntryMode::Main;
+    if (Mode == "ctor") return DetectEntryMode::Ctor;
+    if (Mode == "jni")  return DetectEntryMode::JNILoad;
+    report_fatal_error(Twine("-irobf-detect-entry: unknown mode '") + Mode +
+                       "', expected auto|main|ctor|jni");
+}
+
+// 把一批检测调用插到给定函数入口（main / JNI_OnLoad 共用）。
+static void emitDetectCalls(Module &M, Function *Entry,
+                            ArrayRef<Function *> Checks,
+                            const DetectOptions &opts) {
+    BasicBlock &EntryBB = Entry->getEntryBlock();
+    IRBuilder<> Builder(&EntryBB, EntryBB.getFirstInsertionPt());
+    for (Function *Check : Checks) {
+        if (!Check)
+            continue;
+        if (opts.UseThread) {
+            Function *ThreadFunc = DetectUtils::createThreadFunc(M, Check, opts);
+            Builder.CreateCall(ThreadFunc);
+        } else {
+            Builder.CreateCall(Check);
+        }
+    }
+}
+
+// 创建 void() 内部构造函数，加载期（.init_array）依次调用各检测。
+static Function *createDetectCtor(Module &M, ArrayRef<Function *> Checks,
+                                  const DetectOptions &opts) {
     LLVMContext &Ctx = M.getContext();
-
-    Type *VoidTy = Type::getVoidTy(Ctx);
-    Type *Int8Ty = Type::getInt8Ty(Ctx);
-    Type *Int32Ty = Type::getInt32Ty(Ctx);
-    Type *Int64Ty = Type::getInt64Ty(Ctx);
-    PointerType *CharPtrTy = PointerType::get(Ctx, 0);
-
-    // ===== 创建监控线程函数 =====
-    // 线程参数：子进程PID
-    FunctionType *MonitorThreadTy = FunctionType::get(VoidTy, {CharPtrTy}, false);
-    Function *MonitorThread = Function::Create(
-        MonitorThreadTy,
+    Function *Ctor = Function::Create(
+        FunctionType::get(Type::getVoidTy(Ctx), {}, false),
         GlobalValue::InternalLinkage,
-        M.getDataLayout().getProgramAddressSpace(),
-        "ptrace_monitor_thread",
-        &M
-    );
-    MonitorThread->addFnAttr(Attribute::NoInline);
+        M.getDataLayout().getProgramAddressSpace(), "ndkp_detect_ctor", &M);
+    Ctor->addFnAttr(Attribute::NoInline);
 
-    {
-        BasicBlock *MonEntryBB = BasicBlock::Create(Ctx, "entry", MonitorThread);
-        BasicBlock *MonLoopBB = BasicBlock::Create(Ctx, "loop", MonitorThread);
-        BasicBlock *MonOpenOkBB = BasicBlock::Create(Ctx, "open_ok", MonitorThread);
-        BasicBlock *MonOpenFailBB = BasicBlock::Create(Ctx, "open_fail", MonitorThread);
-        BasicBlock *MonReadLoopBB = BasicBlock::Create(Ctx, "read_loop", MonitorThread);
-        BasicBlock *MonCheckLineBB = BasicBlock::Create(Ctx, "check_line", MonitorThread);
-        BasicBlock *MonParseBB = BasicBlock::Create(Ctx, "parse", MonitorThread);
-        BasicBlock *MonSkipSpaceBB = BasicBlock::Create(Ctx, "skip_space", MonitorThread);
-        BasicBlock *MonCheckPidBB = BasicBlock::Create(Ctx, "check_pid", MonitorThread);
-        BasicBlock *MonTracerZeroBB = BasicBlock::Create(Ctx, "tracer_zero", MonitorThread);
-        BasicBlock *MonTracerOkBB = BasicBlock::Create(Ctx, "tracer_ok", MonitorThread);
-        BasicBlock *MonCloseBB = BasicBlock::Create(Ctx, "close", MonitorThread);
+    BasicBlock *BB = BasicBlock::Create(Ctx, "entry", Ctor);
+    IRBuilder<> Builder(BB);
+    for (Function *Check : Checks) {
+        if (!Check)
+            continue;
+        if (opts.UseThread) {
+            Function *ThreadFunc = DetectUtils::createThreadFunc(M, Check, opts);
+            Builder.CreateCall(ThreadFunc);
+        } else {
+            Builder.CreateCall(Check);
+        }
+    }
+    Builder.CreateRetVoid();
+    return Ctor;
+}
 
-        IRBuilder<> Builder(MonEntryBB);
+static bool injectToCtor(Module &M, ArrayRef<Function *> Checks,
+                         const DetectOptions &opts) {
+    Function *Ctor = createDetectCtor(M, Checks, opts);
+    appendToGlobalCtors(M, Ctor, /*Priority=*/DetectCtorPriority);
+    return true;
+}
 
-        // 获取子进程PID参数
-        Argument *ChildPidArg = &*MonitorThread->arg_begin();
-        Value *ChildPid = Builder.CreatePtrToInt(ChildPidArg, Int32Ty, "child_pid");
+bool DetectUtils::injectToJNILoad(Module &M, ArrayRef<Function *> Checks,
+                                  const DetectOptions &opts) {
+    Function *OnLoad = M.getFunction("JNI_OnLoad");
+    if (!OnLoad || OnLoad->isDeclaration() || OnLoad->empty())
+        return false;
+    emitDetectCalls(M, OnLoad, Checks, opts);
+    return true;
+}
 
-        // sleep 1秒后进入循环
-        FunctionCallee UsleepFunc = M.getOrInsertFunction(
-            "usleep", FunctionType::get(Int32Ty, {Int32Ty}, false));
-        Builder.CreateCall(UsleepFunc, {ConstantInt::get(Int32Ty, 1000000)});
-        Builder.CreateBr(MonLoopBB);
+bool DetectUtils::injectCallsToEntry(Module &M, ArrayRef<Function *> Checks,
+                                     const DetectOptions &opts) {
+    if (Checks.empty())
+        return false;
 
-        // ===== 循环：持续检测 =====
-        Builder.SetInsertPoint(MonLoopBB);
-
-        // 构造 /proc/<child_pid>/status 路径
-        FunctionCallee SprintfFunc = M.getOrInsertFunction(
-            "sprintf", FunctionType::get(Int32Ty, {CharPtrTy, CharPtrTy}, true));
-
-        Constant *StatusFmt = createGlobalString(M, "/proc/%d/status", ".ptrace.status_fmt");
-        Type *PathBufTy = ArrayType::get(Int8Ty, 256);
-        Value *PathBuf = Builder.CreateAlloca(PathBufTy, nullptr, "status_path");
-        Value *PathBufPtr = Builder.CreateBitCast(PathBuf, CharPtrTy);
-        Builder.CreateCall(SprintfFunc, {PathBufPtr, StatusFmt, ChildPid});
-
-        // 打开文件
-        FunctionCallee FopenFunc = M.getOrInsertFunction(
-            "fopen", FunctionType::get(CharPtrTy, {CharPtrTy, CharPtrTy}, false));
-        Constant *ReadMode = createGlobalString(M, "r", ".ptrace.readmode");
-        Value *Fp = Builder.CreateCall(FopenFunc, {PathBufPtr, ReadMode});
-        Value *FpNotNull = Builder.CreateICmpNE(Fp, ConstantPointerNull::get(CharPtrTy));
-        Builder.CreateCondBr(FpNotNull, MonOpenOkBB, MonOpenFailBB);
-
-        Builder.SetInsertPoint(MonOpenFailBB);
-        // 无法打开文件，sleep后重试
-        Builder.CreateCall(UsleepFunc, {ConstantInt::get(Int32Ty, 2000000)});
-        Builder.CreateBr(MonLoopBB);
-
-        Builder.SetInsertPoint(MonOpenOkBB);
-        Type *LineBufTy = ArrayType::get(Int8Ty, 512);
-        Value *LineBuf = Builder.CreateAlloca(LineBufTy, nullptr, "linebuf");
-        Value *LineBufPtr = Builder.CreateBitCast(LineBuf, CharPtrTy);
-
-        Builder.CreateBr(MonReadLoopBB);
-
-        // ===== 逐行读取 =====
-        Builder.SetInsertPoint(MonReadLoopBB);
-        FunctionCallee FgetsFunc = M.getOrInsertFunction(
-            "fgets", FunctionType::get(CharPtrTy, {CharPtrTy, Int32Ty, CharPtrTy}, false));
-        Value *Line = Builder.CreateCall(FgetsFunc, {LineBufPtr, ConstantInt::get(Int32Ty, 512), Fp});
-        Value *LineNotNull = Builder.CreateICmpNE(Line, ConstantPointerNull::get(CharPtrTy));
-        Builder.CreateCondBr(LineNotNull, MonCheckLineBB, MonCloseBB);
-
-        Builder.SetInsertPoint(MonCheckLineBB);
-        FunctionCallee StrstrFunc = M.getOrInsertFunction(
-            "strstr", FunctionType::get(CharPtrTy, {CharPtrTy, CharPtrTy}, false));
-        Constant *TracerPidNeedle = createGlobalString(M, "TracerPid:", ".ptrace.tracerpid");
-        Value *Found = Builder.CreateCall(StrstrFunc, {LineBufPtr, TracerPidNeedle});
-        Value *FoundNotNull = Builder.CreateICmpNE(Found, ConstantPointerNull::get(CharPtrTy));
-        Builder.CreateCondBr(FoundNotNull, MonParseBB, MonReadLoopBB);
-
-        Builder.SetInsertPoint(MonParseBB);
-        Constant *ColonNeedle = createGlobalString(M, ":", ".ptrace.colon");
-        Value *ColonPos = Builder.CreateCall(StrstrFunc, {LineBufPtr, ColonNeedle});
-        Value *ColonNotNull = Builder.CreateICmpNE(ColonPos, ConstantPointerNull::get(CharPtrTy));
-
-        BasicBlock *ParseOkBB = BasicBlock::Create(Ctx, "parse_ok", MonitorThread);
-        Builder.CreateCondBr(ColonNotNull, ParseOkBB, MonReadLoopBB);
-
-        Builder.SetInsertPoint(ParseOkBB);
-        Value *ColonPlusOne = Builder.CreateGEP(Int8Ty, ColonPos, ConstantInt::get(Int64Ty, 1));
-        Builder.CreateBr(MonSkipSpaceBB);
-
-        // 跳过空白
-        Builder.SetInsertPoint(MonSkipSpaceBB);
-        PHINode *CurrentPtr = Builder.CreatePHI(CharPtrTy, 2, "ptr");
-        CurrentPtr->addIncoming(ColonPlusOne, ParseOkBB);
-
-        FunctionCallee IsspaceFunc = M.getOrInsertFunction(
-            "isspace", FunctionType::get(Int32Ty, {Int32Ty}, false));
-        Value *CharVal = Builder.CreateLoad(Int8Ty, CurrentPtr);
-        Value *CharInt = Builder.CreateSExt(CharVal, Int32Ty);
-        Value *IsSpace = Builder.CreateCall(IsspaceFunc, {CharInt});
-        Value *IsSpaceBool = Builder.CreateICmpNE(IsSpace, ConstantInt::get(Int32Ty, 0));
-        Value *NextPtr = Builder.CreateGEP(Int8Ty, CurrentPtr, ConstantInt::get(Int64Ty, 1));
-        CurrentPtr->addIncoming(NextPtr, MonSkipSpaceBB);
-        Builder.CreateCondBr(IsSpaceBool, MonSkipSpaceBB, MonCheckPidBB);
-
-        // 检查PID值
-        Builder.SetInsertPoint(MonCheckPidBB);
-        FunctionCallee StrtoulFunc = M.getOrInsertFunction(
-            "strtoul", FunctionType::get(Int64Ty, {CharPtrTy, CharPtrTy, Int32Ty}, false));
-        Value *PidValue = Builder.CreateCall(StrtoulFunc,
-            {CurrentPtr, ConstantPointerNull::get(CharPtrTy), ConstantInt::get(Int32Ty, 10)});
-
-        // TracerPid == 0 → trace关系断开 → 被调试器剥离
-        Value *IsZero = Builder.CreateICmpEQ(PidValue, ConstantInt::get(Int64Ty, 0));
-        Builder.CreateCondBr(IsZero, MonTracerZeroBB, MonTracerOkBB);
-
-        // TracerPid == 0：kill子进程 + 调用report
-        Builder.SetInsertPoint(MonTracerZeroBB);
-        FunctionCallee KillFunc = M.getOrInsertFunction(
-            "kill", FunctionType::get(Int32Ty, {Int32Ty, Int32Ty}, false));
-        Builder.CreateCall(KillFunc, {ChildPid, ConstantInt::get(Int32Ty, 9)});
-        Builder.CreateCall(reportFunc);
-        Builder.CreateUnreachable();
-
-        // TracerPid != 0：正常，关闭文件，sleep后继续循环
-        Builder.SetInsertPoint(MonTracerOkBB);
-        FunctionCallee FcloseFunc = M.getOrInsertFunction(
-            "fclose", FunctionType::get(Int32Ty, {CharPtrTy}, false));
-        Builder.CreateCall(FcloseFunc, {Fp});
-        Builder.CreateCall(UsleepFunc, {ConstantInt::get(Int32Ty, 2000000)});
-        Builder.CreateBr(MonLoopBB);
-
-        Builder.SetInsertPoint(MonCloseBB);
-        Builder.CreateCall(FcloseFunc, {Fp});
-        Builder.CreateCall(UsleepFunc, {ConstantInt::get(Int32Ty, 2000000)});
-        Builder.CreateBr(MonLoopBB);
+    switch (detectEntryMode()) {
+    case DetectEntryMode::Main:
+        // 严格回退到旧行为：只有已定义的 main 才注入（.so 上即静默跳过）。
+        if (Function *Main = M.getFunction("main"))
+            if (!Main->isDeclaration() && !Main->empty()) {
+                emitDetectCalls(M, Main, Checks, opts);
+                return true;
+            }
+        return false;
+    case DetectEntryMode::Ctor:
+        return injectToCtor(M, Checks, opts);
+    case DetectEntryMode::JNILoad:
+        // 优先 JNI_OnLoad；该 TU 里没有 JNI_OnLoad 定义时退回 ELF 构造器。
+        if (injectToJNILoad(M, Checks, opts))
+            return true;
+        return injectToCtor(M, Checks, opts);
+    case DetectEntryMode::Auto:
+        break;
     }
 
-    // ===== 创建主函数：fork + PTRACE_TRACEME + waitpid + PTRACE_CONT =====
-    FunctionType *FuncTy = FunctionType::get(VoidTy, {}, false);
-    Function *Func = Function::Create(
-        FuncTy,
-        GlobalValue::InternalLinkage,
-        M.getDataLayout().getProgramAddressSpace(),
-        "ptrace_self_attach",
-        &M
-    );
-    Func->addFnAttr(Attribute::NoInline);
+    if (Function *Main = M.getFunction("main"))
+        if (!Main->isDeclaration() && !Main->empty()) {
+            emitDetectCalls(M, Main, Checks, opts);
+            return true;
+        }
+    return injectToCtor(M, Checks, opts);
+}
 
-    BasicBlock *EntryBB = BasicBlock::Create(Ctx, "entry", Func);
-    BasicBlock *ForkDoneBB = BasicBlock::Create(Ctx, "fork_done", Func);
-    BasicBlock *ChildBB = BasicBlock::Create(Ctx, "child", Func);
-    BasicBlock *ParentBB = BasicBlock::Create(Ctx, "parent", Func);
-    BasicBlock *WaitDoneBB = BasicBlock::Create(Ctx, "wait_done", Func);
-    BasicBlock *ContDoneBB = BasicBlock::Create(Ctx, "cont_done", Func);
-    BasicBlock *StartMonitorBB = BasicBlock::Create(Ctx, "start_monitor", Func);
-    BasicBlock *ExitBB = BasicBlock::Create(Ctx, "exit", Func);
+bool DetectUtils::usesMainEntry(Module &M) {
+    if (detectEntryMode() == DetectEntryMode::Ctor)
+        return false;
+    if (detectEntryMode() == DetectEntryMode::JNILoad) {
+        Function *OnLoad = M.getFunction("JNI_OnLoad");
+        return OnLoad && !OnLoad->isDeclaration() && !OnLoad->empty();
+    }
+    if (Function *Main = M.getFunction("main"))
+        if (!Main->isDeclaration() && !Main->empty())
+            return true;
+    return false;
+}
 
-    IRBuilder<> Builder(EntryBB);
-
-    // fork()
-    FunctionCallee ForkFunc = M.getOrInsertFunction(
-        "fork", FunctionType::get(Int32Ty, {}, false));
-    Value *ForkRet = Builder.CreateCall(ForkFunc, {});
-    Builder.CreateBr(ForkDoneBB);
-
-    // 判断父子进程
-    Builder.SetInsertPoint(ForkDoneBB);
-    PHINode *PidPhi = Builder.CreatePHI(Int32Ty, 1, "pid");
-    PidPhi->addIncoming(ForkRet, EntryBB);
-
-    Value *IsChild = Builder.CreateICmpEQ(PidPhi, ConstantInt::get(Int32Ty, 0));
-    Builder.CreateCondBr(IsChild, ChildBB, ParentBB);
-
-    // ===== 子进程：PTRACE_TRACEME =====
-    Builder.SetInsertPoint(ChildBB);
-
-    // ptrace(PTRACE_TRACEME, 0, NULL, NULL)
-    // PTRACE_TRACEME = 0
-    FunctionCallee PtraceFunc = M.getOrInsertFunction(
-        "ptrace",
-        FunctionType::get(Int64Ty, {Int64Ty, Int64Ty, Int64Ty, Int64Ty}, false));
-
-    Builder.CreateCall(PtraceFunc, {
-        ConstantInt::get(Int64Ty, 0),   // PTRACE_TRACEME
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0)
-    });
-
-    // 子进程直接返回，继续执行程序正常逻辑
-    // raise(SIGSTOP) 让父进程有机会 waitpid
-    FunctionCallee RaiseFunc = M.getOrInsertFunction(
-        "raise", FunctionType::get(Int32Ty, {Int32Ty}, false));
-    Builder.CreateCall(RaiseFunc, {ConstantInt::get(Int32Ty, 19)}); // SIGSTOP = 19
-
-    Builder.CreateRetVoid();
-
-    // ===== 父进程：waitpid + PTRACE_CONT =====
-    Builder.SetInsertPoint(ParentBB);
-
-    // waitpid(child_pid, &status, 0)
-    FunctionCallee WaitpidFunc = M.getOrInsertFunction(
-        "waitpid",
-        FunctionType::get(Int32Ty, {Int32Ty, CharPtrTy, Int32Ty}, false));
-
-    Value *StatusAlloca = Builder.CreateAlloca(Int32Ty, nullptr, "status");
-    Value *StatusPtr = Builder.CreateBitCast(StatusAlloca, CharPtrTy);
-    Builder.CreateCall(WaitpidFunc, {PidPhi, StatusPtr, ConstantInt::get(Int32Ty, 0)});
-    Builder.CreateBr(WaitDoneBB);
-
-    Builder.SetInsertPoint(WaitDoneBB);
-
-    // ptrace(PTRACE_CONT, child_pid, NULL, NULL)
-    // PTRACE_CONT = 7
-    Value *ChildPidInt64 = Builder.CreateSExt(PidPhi, Int64Ty);
-    Builder.CreateCall(PtraceFunc, {
-        ConstantInt::get(Int64Ty, 7),   // PTRACE_CONT
-        ChildPidInt64,
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0)
-    });
-    Builder.CreateBr(ContDoneBB);
-
-    Builder.SetInsertPoint(ContDoneBB);
-
-    // 启动监控线程
-    Builder.CreateBr(StartMonitorBB);
-
-    Builder.SetInsertPoint(StartMonitorBB);
-
-    // 创建pthread线程运行监控函数
-    Type *PthreadTy = StructType::create(Ctx, "pthread_t");
-    Value *Thread = Builder.CreateAlloca(PthreadTy, nullptr, "monitor_thread");
-
-    FunctionCallee PthreadCreateFunc = M.getOrInsertFunction(
-        "pthread_create",
-        FunctionType::get(Int32Ty, {CharPtrTy, CharPtrTy, CharPtrTy, CharPtrTy}, false));
-
-    // 将子进程PID作为线程参数传递（转为指针）
-    Value *ChildPidAsPtr = Builder.CreateIntToPtr(PidPhi, CharPtrTy, "pid_as_ptr");
-
-    Value *ThreadPtr = Builder.CreateBitCast(Thread, CharPtrTy);
-    Value *MonitorFuncPtr = Builder.CreateBitCast(MonitorThread, CharPtrTy);
-
-    Builder.CreateCall(PthreadCreateFunc, {
-        ThreadPtr,
-        ConstantPointerNull::get(CharPtrTy),
-        MonitorFuncPtr,
-        ChildPidAsPtr
-    });
-
-    Builder.CreateBr(ExitBB);
-
-    Builder.SetInsertPoint(ExitBB);
-    Builder.CreateRetVoid();
-
-    return Func;
+bool DetectUtils::injectToEntry(Module &M, Function *checkFunc,
+                                const DetectOptions &opts) {
+    if (!checkFunc)
+        return false;
+    return injectCallsToEntry(M, ArrayRef<Function *>(&checkFunc, 1), opts);
 }
 
 Function* DetectUtils::createEnvVarCheckFunc(Module &M, Function *reportFunc, const std::string &envKey) {

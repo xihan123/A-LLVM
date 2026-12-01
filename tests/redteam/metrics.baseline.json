@@ -1,0 +1,322 @@
+{
+  "schema_version": 1,
+  "samples": {
+    "cse-antitamper.so": {
+      "schema_version": 1,
+      "sample": {
+        "filename": "cse-antitamper.so",
+        "sha256": "194942534de777f502f3cf82c9fc90c9fa5bbc9604f90a03bc3c806b5af7e32e",
+        "size_bytes": 133456,
+        "elf_class": 64,
+        "byte_order": "little",
+        "machine": 183,
+        "architecture": "aarch64"
+      },
+      "function_surface": {
+        "method": "eh_frame",
+        "confidence": "high",
+        "fde_count": 125,
+        "function_count": 125,
+        "median_function_size_bytes": 60,
+        "executable_sections": [
+          {
+            "name": ".text",
+            "address": 14816,
+            "size_bytes": 20836,
+            "fde_count": 96,
+            "function_count": 96
+          },
+          {
+            "name": ".s0",
+            "address": 35652,
+            "size_bytes": 73824,
+            "fde_count": 29,
+            "function_count": 29
+          },
+          {
+            "name": ".plt",
+            "address": 109488,
+            "size_bytes": 656,
+            "fde_count": 0,
+            "function_count": 0
+          }
+        ],
+        "eh_frame_hdr": {
+          "present": true,
+          "version": 1,
+          "eh_frame_pointer_encoding": 27,
+          "fde_count_encoding": 3,
+          "table_encoding": 59,
+          "eh_frame_address": 9760,
+          "header_fde_count": 125,
+          "table_entry_count": 125,
+          "count_matches_fdes": true,
+          "table_matches_fdes": true
+        }
+      },
+      "code_density": {
+        "executable_bytes": 95316,
+        "function_count": 125,
+        "bytes_per_function": 762.528,
+        "aarch64": {
+          "supported": true,
+          "bl_count": 2688,
+          "bl_per_kib": 28.877753997230265,
+          "blr_count": 31,
+          "blr_per_kib": 0.3330395736287717,
+          "br_count": 53,
+          "br_per_kib": 0.5693902387846741
+        }
+      },
+      "entropy": {
+        "window_size_bytes": 4096,
+        "high_entropy_threshold": 7.5,
+        "denominator": "file_bytes",
+        "file_bytes": 133456,
+        "window_count": 33,
+        "mean_bits_per_byte": 5.447608161393775,
+        "max_bits_per_byte": 6.583576809434428,
+        "high_entropy_bytes": 0,
+        "high_entropy_byte_fraction": 0.0,
+        "windows": [
+          {
+            "offset": 0,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 2.9264097821326076
+          },
+          {
+            "offset": 4096,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.078626860335228
+          },
+          {
+            "offset": 8192,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 4.862610878293783
+          },
+          {
+            "offset": 12288,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.936726595388998
+          },
+          {
+            "offset": 16384,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.347813257610164
+          },
+          {
+            "offset": 20480,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.424566975572059
+          },
+          {
+            "offset": 24576,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.363601631700339
+          },
+          {
+            "offset": 28672,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.3979445295805215
+          },
+          {
+            "offset": 32768,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.515150250671939
+          },
+          {
+            "offset": 36864,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.070439207106275
+          },
+          {
+            "offset": 40960,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.583576809434428
+          },
+          {
+            "offset": 45056,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.82766028064971
+          },
+          {
+            "offset": 49152,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.008328957360815
+          },
+          {
+            "offset": 53248,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.921849002718191
+          },
+          {
+            "offset": 57344,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.962178698301999
+          },
+          {
+            "offset": 61440,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.932713305355607
+          },
+          {
+            "offset": 65536,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.9232379210558594
+          },
+          {
+            "offset": 69632,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.901255890151015
+          },
+          {
+            "offset": 73728,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.937141940321988
+          },
+          {
+            "offset": 77824,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.90573441107895
+          },
+          {
+            "offset": 81920,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 6.2254329096555585
+          },
+          {
+            "offset": 86016,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.835428183321414
+          },
+          {
+            "offset": 90112,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.939948662424555
+          },
+          {
+            "offset": 94208,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.801379916201942
+          },
+          {
+            "offset": 98304,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.876003314291184
+          },
+          {
+            "offset": 102400,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.862289344714174
+          },
+          {
+            "offset": 106496,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.491821703775769
+          },
+          {
+            "offset": 110592,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 2.971249319584876
+          },
+          {
+            "offset": 114688,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 2.328543741524586
+          },
+          {
+            "offset": 118784,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 2.9464242168248407
+          },
+          {
+            "offset": 122880,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 4.822965525732172
+          },
+          {
+            "offset": 126976,
+            "size_bytes": 4096,
+            "shannon_bits_per_byte": 5.101484952125937
+          },
+          {
+            "offset": 131072,
+            "size_bytes": 2384,
+            "shannon_bits_per_byte": 2.5146422589671684
+          }
+        ]
+      },
+      "imports": {
+        "total_count": 42,
+        "unique_count": 42,
+        "names": [
+          "_ZNSt13exception_ptrC1ERKS_",
+          "_ZNSt13exception_ptrD1Ev",
+          "_ZNSt13exception_ptraSERKS_",
+          "_ZSt17current_exceptionv",
+          "_ZSt17rethrow_exceptionSt13exception_ptr",
+          "_ZSt9terminatev",
+          "_ZTISt9exception",
+          "__cxa_atexit",
+          "__cxa_begin_catch",
+          "__cxa_end_catch",
+          "__cxa_finalize",
+          "__errno",
+          "__gxx_personality_v0",
+          "__sF",
+          "__system_property_get",
+          "abort",
+          "dl_iterate_phdr",
+          "fflush",
+          "fprintf",
+          "free",
+          "fwrite",
+          "getauxval",
+          "getpid",
+          "kill",
+          "malloc",
+          "memcpy",
+          "memfd_create",
+          "memset",
+          "pthread_getspecific",
+          "pthread_key_create",
+          "pthread_key_delete",
+          "pthread_mutex_lock",
+          "pthread_mutex_unlock",
+          "pthread_once",
+          "pthread_rwlock_rdlock",
+          "pthread_rwlock_unlock",
+          "pthread_rwlock_wrlock",
+          "pthread_setspecific",
+          "realloc",
+          "strcmp",
+          "strncmp",
+          "syscall"
+        ],
+        "by_family": {
+          "ptrace": 0,
+          "fork": 0,
+          "inotify": 0,
+          "memfd": 1,
+          "prctl": 0,
+          "kill": 1,
+          "stat": 0,
+          "lstat": 0,
+          "access": 0
+        }
+      },
+      "strings": {
+        "minimum_length": 4,
+        "total_count": 717,
+        "business_plaintext_count": 612,
+        "excluded_runtime_count": 105,
+        "business_filter": "heuristic",
+        "heuristic_description": "ASCII printable file runs >=4 bytes; exclude recognizable libc/libc++/ABI/unwind names (including exact common libc symbols), diagnostics and source paths by regex; remaining runs are only a business-plaintext heuristic, not attributed application literals."
+      },
+      "symbols": {
+        "dynsym_defined_func_count": 3,
+        "has_symtab": true
+      }
+    }
+  }
+}

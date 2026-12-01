@@ -27,6 +27,14 @@
 
 using namespace llvm;
 
+namespace llvm {
+// 定义在 ObfuscationOptions.cpp：-irobf-indbr-scope / -irobf-icall-scope 是否被显式指定。
+bool isIndBrScopeConfigured();
+bool isICallScopeConfigured();
+bool isIndBrScopeNone();
+bool isICallScopeNone();
+} // namespace llvm
+
 static cl::opt<bool>
 EnableIRObfuscation("irobf", cl::init(false), cl::NotHidden,
                     cl::desc("Enable IR Code Obfuscation."), cl::ZeroOrMore);
@@ -167,10 +175,25 @@ static cl::opt<bool> StrictMainEntry(
     cl::desc("Fail if requested main-only detections have no defined main in "
              "this translation unit; does not enable any detection."));
 
+// -irobf-detect-entry 的当前取值。该 cl::opt 定义在 DetectUtils.cpp，此处只按名字
+// 从全局注册表读取，不重复注册。
+static bool isDetectEntryMainOnly() {
+  auto &Options = cl::getRegisteredOptions();
+  auto It = Options.find("irobf-detect-entry");
+  if (It == Options.end() || It->second->getNumOccurrences() == 0)
+    return false; // 未注册或未显式指定 ⇒ 默认 auto（非 main 策略）
+  return static_cast<cl::opt<std::string> *>(It->second)->getValue() == "main";
+}
+
 static bool checkMainOnlyOptions(Module &M) {
   Function *Main = M.getFunction("main");
   if (Main && !Main->isDeclaration())
     return true;
+  // 入口策略 auto（默认）/ctor/jni 会把检测注入 ELF 构造器或 JNI_OnLoad，本 TU 没有
+  // main 是正常情况，不能告警；只有历史模式 -irobf-detect-entry=main 才保留
+  // "无 main 则跳过"的逐条告警与 -irobf-main-entry-strict 的硬失败。
+  if (!isDetectEntryMainOnly())
+    return false;
   const struct {
     bool Enabled;
     const char *Flag;
@@ -333,7 +356,10 @@ uint64_t llvm::getCertBindHi() {
 }
 
 bool llvm::isIRObfuscationEnabled() {
-  return SegmentedUnsupported || !SegmentedOutputUnsupported.empty() || EnableIRObfuscation || EnableIndirectBr || EnableIndirectCall ||
+  return SegmentedUnsupported || !SegmentedOutputUnsupported.empty() ||
+         (isIndBrScopeConfigured() && !isIndBrScopeNone()) ||
+         (isICallScopeConfigured() && !isICallScopeNone()) || EnableIRObfuscation ||
+         EnableIndirectBr || EnableIndirectCall ||
          EnableIndirectGV || EnableIRFlattening || EnableIRStringEncryption ||
          EnableStrPerKey || EnableStrBind || EnableStrHardened ||
          EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
@@ -344,6 +370,8 @@ bool llvm::isIRObfuscationEnabled() {
 }
 
 // 在所有 pass 之后改名；FLA、间接调用和 VMP 在执行期间依赖 .AProtect 段前缀。
+// 不变量：本函数必须是 runOnModule 的最后一步（run(M) 之后），任何新增 pass 都要加在它
+// 之前 —— 段名在改名后不可再作为"受保护产物"的判据（LLVM 21 侧已改为属性兜底）。
 static void scrubPostLinkFingerprints(Module &M) {
   // 四类段分别改名，避免合并代码、只读数据和可写数据的段标志。
   static const struct {
@@ -361,6 +389,10 @@ static void scrubPostLinkFingerprints(Module &M) {
     StringRef S = GO.getSection();
     for (const auto &E : kSectionMap)
       if (S == E.From) {
+        // 段名是易碎信号：改名同时把"这是受保护产物"钉成函数属性，供改名之后的判断
+        // 按属性兜底（与 LLVM 21 侧 isProtectedCodeArtifact 对齐）。
+        if (auto *Fn = dyn_cast<Function>(&GO))
+          Fn->addFnAttr("ndkp.protected-code");
         GO.setSection(E.To);
         return;
       }
@@ -443,16 +475,21 @@ struct ObfuscationPassManager : public ModulePass {
   }
 
   bool runOnModule(Module &M) override {
+    // 仅用于 main 模式下的告警/strict 校验（见 checkMainOnlyOptions）。
     const bool HasMain = checkMainOnlyOptions(M);
+    const bool HasDetectEntry = HasMain || !isDetectEntryMainOnly();
     if (SegmentedUnsupported || !SegmentedOutputUnsupported.empty())
       report_fatal_error("segmented-data options require LLVM 21");
-    bool hasObf = EnableIndirectBr || EnableIndirectCall || EnableIndirectGV ||
+    bool hasObf = (isIndBrScopeConfigured() && !isIndBrScopeNone()) ||
+                  (isICallScopeConfigured() && !isICallScopeNone()) ||
+                  EnableIndirectBr || EnableIndirectCall || EnableIndirectGV ||
                   EnableIRFlattening || EnableIRStringEncryption ||
                   EnableStrPerKey || EnableStrBind || EnableStrHardened || EnableStrHardened ||
                   EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
                   EnableVMProtect ||
-                  (HasMain && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
-                               EnableVmProtectDetect || EnableBanDump || EnableHideMaps || EnableFakeMaps)) ||
+                  (HasDetectEntry && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
+                                      EnableVmProtectDetect || EnableBanDump || EnableHideMaps ||
+                                      EnableFakeMaps)) ||
                   EnableSelfCheck || EnableSelfCheckEntry ||
                   EnableCertBind;
     if (hasObf)
@@ -487,6 +524,25 @@ struct ObfuscationPassManager : public ModulePass {
     }
 
     const auto Options(getOptions());
+
+    // 显式指定非 none 的 scope 时告警并补开对应 pass。
+    if (isIndBrScopeConfigured() && !isIndBrScopeNone() &&
+        !Options->indBrOpt()->isEnabled()) {
+      errs() << "[A-LLVM] warning: " << M.getModuleIdentifier()
+             << ": -irobf-indbr-scope given without -irobf-indbr; enabling "
+                "IndirectBranch\n";
+      Options->indBrOpt()->setEnable(true);
+      EnableIndirectBr = true;
+    }
+    if (isICallScopeConfigured() && !isICallScopeNone() &&
+        !Options->iCallOpt()->isEnabled()) {
+      errs() << "[A-LLVM] warning: " << M.getModuleIdentifier()
+             << ": -irobf-icall-scope given without -irobf-icall; enabling "
+                "IndirectCall\n";
+      Options->iCallOpt()->setEnable(true);
+      EnableIndirectCall = true;
+    }
+
     unsigned pointerSize = M.getDataLayout().getTypeAllocSize(
         PointerType::getUnqual(M.getContext()));
 
@@ -521,26 +577,28 @@ struct ObfuscationPassManager : public ModulePass {
       add(llvm::createStringEncryptionPass(Options.get()));
     if (EnableIndirectGV || Options->indGvOpt()->isEnabled())
       add(llvm::createIndirectGlobalVariablePass(Options.get()));
-    if (EnableIndirectCall || Options->iCallOpt()->isEnabled())
+    if (!isICallScopeNone() && (EnableIndirectCall || Options->iCallOpt()->isEnabled()))
       add(llvm::createIndirectCallPass(Options.get()));
     if (EnableIRFlattening || Options->flaOpt()->isEnabled())
       add(llvm::createFlatteningPass(pointerSize, Options.get()));
     if (EnableIndirectBr || Options->indBrOpt()->isEnabled())
       add(llvm::createIndirectBranchPass(Options.get()));
 
-    if (HasMain && EnableIdaDetect)
+    // 入口选择交给 DetectUtils（-irobf-detect-entry=auto|main|ctor|jni）：没有 main 的
+    // .so 也能把检测挂到 .init_array / JNI_OnLoad，故这里不再按 HasMain 过滤。
+    if (HasDetectEntry && EnableIdaDetect)
       add(llvm::createIdaDetectPass());
-    if (HasMain && EnableTimeDetect)
+    if (HasDetectEntry && EnableTimeDetect)
       add(llvm::createTimeDetectPass());
-    if (HasMain && EnableRootDetect)
+    if (HasDetectEntry && EnableRootDetect)
       add(llvm::createRootDetectPass());
-    if (HasMain && EnableVmProtectDetect)
+    if (HasDetectEntry && EnableVmProtectDetect)
       add(llvm::createVmProtectDetectPass());
-    if (HasMain && EnableBanDump)
+    if (HasDetectEntry && EnableBanDump)
       add(llvm::createBanDumpPass());
-    if (HasMain && EnableHideMaps)
+    if (HasDetectEntry && EnableHideMaps)
       add(llvm::createHideMapsPass());
-    if (HasMain && EnableFakeMaps)
+    if (HasDetectEntry && EnableFakeMaps)
       add(llvm::createFakeMapsPass());
 
     // 自校验最后：读取 VMP 产出的 gv_code_seg_<fn> 最终字节，注入加载期完整性校验。

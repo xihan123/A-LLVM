@@ -134,9 +134,10 @@ obfuscation/llvm-<major>/
 - `-irobf-cert-bind`、`-irobf-cert-file=`（APK 签名证书绑定：把运行期 APK 签名证书 SHA-256 派生的 128-bit 混合值折进 CSE 字符串 pepper 与 VMP 函数密钥——与包名绑定同一「非分支、fail-closed」范式，仅在被指定证书签名时才正确解密/执行；证书从磁盘 APK v2/v3 签名块双源共识读取，避开可被 hook 的 `getPackageInfo`。字符串绑定需 `-irobf-cse`、VMP 密钥绑定需 `-irobf-vmp`；运行期读证书由 app 侧链接 `runtime/ndkp_apkcert.cpp` 提供，其余 IR 由 overlay 自动注入）；
 - `-irobf-cie`、`-irobf-cfe`；
 - `-irobf-fla`；
-- `-irobf-indbr`、`-irobf-icall`、`-irobf-indgv`；
+- `-irobf-indbr`、`-irobf-icall`、`-irobf-indgv`；`-irobf-indbr-scope=`、`-irobf-icall-scope=`（默认 `post` 保持历史选择逻辑、既有产物逐字节不变；`all` 覆盖此前未受保护的 `.text` runtime 段，解释器与 CSE/QSEG/证书 runtime helper 仍排除；`none` 关闭。只给 scope 不给 pass 时告警并补开对应 pass；`-irobf-indbr-scope=none` 与 `-irobf-vmp-post` 互斥）；
 - `-irobf-vmp`、`-irobf-vm_functions=`、`-irobf-vmp-noinline`（函数级虚拟化）；
-- `-irobf-idadetect`、`-irobf-timedetect`、`-irobf-rootdetect`、`-irobf-vmdetect`、`-irobf-bandump`、`-irobf-hidemaps`、`-irobf-fakemaps`（反分析检测注入，注入到 `main`）。
+- `-irobf-idadetect`、`-irobf-timedetect`、`-irobf-rootdetect`、`-irobf-vmdetect`、`-irobf-bandump`、`-irobf-hidemaps`、`-irobf-fakemaps`（反分析检测注入）；注入点由 `-irobf-detect-entry=auto|main|ctor|jni` 决定（默认 `auto`：有已定义 `main` 注到 `main`，否则生成 `ndkp_detect_ctor` 挂 `llvm.global_ctors` 优先级 104，排在 SelfCheck 101/102、CertBind 101、CSE hardened 102/103 之后以保证解密链路就绪；`main` 保留旧行为，`-irobf-main-entry-strict` 只在 `main` 模式 fatal）。`-irobf-bandump-scope=call|ctor`（默认 `call`）控制进程级 `prctl(PR_SET_DUMPABLE,0)` 是否在加载期 ctor 直接执行；HideMaps 在 App 沙箱内写 `/data/local/tmp` 与 `mount --bind` 失败改为静默。
+- `-irobf-selfcheck-hmac`（默认关）：把 `-irobf-selfcheck` 的每 blob 8 字节 FNV-1a64 换成 32 字节 HMAC-SHA256 tag，编译期与运行期用同一密钥派生（build key、证书混合值、包名混合值、nonce 的异或，与 cert-bind 同构）复算，失配走原 report/kill 路径。产物证据：FNV 只含 `0xcbf2`/`0x8422`/`0x1b3`，HMAC 只含 SHA-256 IV `0x6a09e667`/`0xbb67ae85`，目标文件 31,920 → 52,048 字节；实现以 RFC 4231 向量 1、2 独立验证。与 `-irobf-segmented-data` 互斥。
 - `-irobf-debug`（默认关）：调试模式。**关闭时（release，默认）**在所有 pass 跑完后对整模块去指纹——把 `.AProtect.*` 段改名为 `.s0/.s1/.s2/.s3`（标志由符号种类推导，逐位不变）、删除 VMP 解释器的 `vm_debug_log_*` 调试串（`[vm-debug]…`、`vm-entry` 等 stage 令牌）、剥除本模块 `llvm.ident`。开启时保留上述特征以便诊断。最终 `.so` 的 `.comment` 还含 NDK CRT/libc++/lld 贡献（无 link 后处理入口，且与官方 clang 同版本、非唯一指纹），彻底清零需 link 后 `llvm-strip -R .comment <输出.so>`。
 
 `include/ndkp.h` 提供 `NDKP_STR_ENCRYPT`、`NDKP_STR_BIND`、`NDKP_FLATTEN`、`NDKP_VMP` 四个选择/配置注解宏及 `NDKP_SELFCHECK` 标记，分别写入标签 `ndkp.string_encrypt`、`ndkp.str_bind`、`ndkp.fla`、`ndkp.vmp`。`ndkp.string_encrypt` / `ndkp.str_bind` 折叠为 `+cse`、`ndkp.fla` 折叠为 `+fla`；`ndkp.vmp` 按函数名匹配，等价于 `-irobf-vm_functions=`。CSE/FLA 正向注解不构成白名单，未标记函数仍继承功能开关；VMP 按注解或函数名选择。所有注解仍需配合对应命令行开关（`-irobf-cse` / `-irobf-fla` / `-irobf-vmp`）。例外：`NDKP_STR_BIND` 只要出现在模块任一函数上即会模块级开启 bind 模式（字符串加密对全模块生效），但仍需 `-irobf-cse` 与 `-irobf-cse-bind-package=<包名>`。
@@ -177,8 +178,8 @@ AArch64 后端 `-aarch64-obfuscate-*` 尚未实现。
 | 功能 | 发布前置条件 |
 | --- | --- |
 | 字符串 per-key / 包名绑定（`-irobf-cse-perkey` / `-irobf-cse-bind`） | 已实现（ChaCha8 派生密钥 + `/proc/self/cmdline` 包名折入 pepper）；真机 arm64-v8a 与 armeabi-v7a 验证通过（细节见下文「实现记录」） |
-| 反分析探针（`-irobf-*detect`/`bandump`/`*maps`） | 已实现（注入 `main`）；待误报测试 + `.so` 场景改注入 `.init_array` |
-| 代码完整性自校验（`-irobf-selfcheck`） | VMP 字节码内部校验：加载期以 volatile 读复算各 blob 的 FNV-1a64，失配时以裸 syscall 终止；运行期哈希累积值折入 VMP 入口密钥。p7 可加 `-irobf-selfcheck-entry`，在每次 VM 入口复验当前 blob 并折入实测哈希。入口用元数据标记定位，整数混淆后仍生效。FNV 不提供密码学认证，不覆盖解释器或其他机器码；本 SO 的代码复验另见 `NDKP_CSE_RECHECK`。可写数据和检查器本身仍可能被同进程攻击者改写。 |
+| 反分析探针（`-irobf-*detect`/`bandump`/`*maps`） | 已实现；`-irobf-detect-entry` 默认 `auto` 下无 `main` 的 `.so` 注入 `.init_array` 优先级 104（排在 SelfCheck/CertBind/CSE hardened 之后），`main` 模式保留旧行为；`-irobf-bandump-scope` 默认 `call` 时 ctor 路径不直接 prctl。待误报测试 + 设备侧语义验证（本轮仅构建/目标文件级冒烟） |
+| 代码完整性自校验（`-irobf-selfcheck`） | VMP 字节码内部校验：加载期以 volatile 读复算各 blob 的 FNV-1a64，失配时以裸 syscall 终止；运行期哈希累积值折入 VMP 入口密钥。p7 可加 `-irobf-selfcheck-entry`，在每次 VM 入口复验当前 blob 并折入实测哈希。入口用元数据标记定位，整数混淆后仍生效。FNV 不提供密码学认证，不覆盖解释器或其他机器码；本 SO 的代码复验另见 `NDKP_CSE_RECHECK`。可写数据和检查器本身仍可能被同进程攻击者改写。可选 `-irobf-selfcheck-hmac` 把 FNV-1a64 换成 HMAC-SHA256 32 字节 tag（默认关；RFC 4231 向量 1/2 已验证，设备侧语义待验证；与 `-irobf-segmented-data` 互斥）。 |
 | VMP（`-irobf-vmp`） | 已实现，真机验证真正经解释器执行（关键修复与性能数据见下文「实现记录」） |
 | AArch64 后端混淆 | 独立补丁和机器码测试 |
 | macOS Host | runner、dmg 打包和签名处理 |

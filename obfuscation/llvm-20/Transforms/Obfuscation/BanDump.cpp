@@ -20,11 +20,21 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Pass.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
 #define DEBUG_TYPE "bandump"
 
 using namespace llvm;
+
+// prctl(PR_SET_DUMPABLE, 0) 是进程级副作用：在 ELF 构造器（加载期）里直接调用，
+// 会让整个进程在应用代码跑起来之前就不可 dump，也会波及同一进程内的其它 .so。
+// 因此默认推迟到应用入口/首次敏感调用路径（-irobf-bandump-scope=call）。
+static cl::opt<std::string> BanDumpScope(
+    "irobf-bandump-scope", cl::init("call"), cl::NotHidden,
+    cl::desc("BanDump prctl(PR_SET_DUMPABLE) timing: ctor|call "
+             "(call: no prctl when injected into load-time ELF ctor)."),
+    cl::ZeroOrMore);
 
 namespace {
 
@@ -40,8 +50,11 @@ struct BanDump : public ModulePass {
     }
 
     bool runOnModule(Module &M) override;
-    
+
     Function* createBanDumpFunc(Module &M);
+
+    // 本次注入是否落在 main/JNI_OnLoad 入口（false => 加载期 ELF ctor）
+    bool BanDumpInMainEntry = false;
 };
 
 }
@@ -113,20 +126,30 @@ Function* BanDump::createBanDumpFunc(Module &M) {
     Value *RlimitPtr = Builder.CreateBitCast(Rlimit, CharPtrTy);
     Builder.CreateCall(SetrlimitFunc, {RlimitCore, RlimitPtr});
     
-    // 使用prctl禁止ptrace
-    FunctionCallee PrctlFunc = M.getOrInsertFunction(
-        "prctl",
-        FunctionType::get(Int32Ty, {Int32Ty, Int64Ty, Int64Ty, Int64Ty, Int64Ty}, false)
-    );
-    
-    // PR_SET_DUMPABLE = 4, 设置为0禁止dump
-    Builder.CreateCall(PrctlFunc, {
-        ConstantInt::get(Int32Ty, 4),
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0),
-        ConstantInt::get(Int64Ty, 0)
-    });
+    // 使用prctl禁止ptrace。
+    // scope=call（默认）：若本函数作为加载期 ctor 注入，则跳过 prctl，
+    //   避免"库一加载整个进程就不可 dump"的进程级副作用；
+    // scope=ctor：保持旧行为，ctor 里直接 prctl。
+    const std::string Scope = BanDumpScope;
+    if (Scope != "call" && Scope != "ctor")
+        report_fatal_error(Twine("-irobf-bandump-scope: unknown value '") + Scope +
+                           "', expected ctor|call");
+    const bool EmitPrctl = (Scope == "ctor") || BanDumpInMainEntry;
+    if (EmitPrctl) {
+        FunctionCallee PrctlFunc = M.getOrInsertFunction(
+            "prctl",
+            FunctionType::get(Int32Ty, {Int32Ty, Int64Ty, Int64Ty, Int64Ty, Int64Ty}, false)
+        );
+
+        // PR_SET_DUMPABLE = 4, 设置为0禁止dump
+        Builder.CreateCall(PrctlFunc, {
+            ConstantInt::get(Int32Ty, 4),
+            ConstantInt::get(Int64Ty, 0),
+            ConstantInt::get(Int64Ty, 0),
+            ConstantInt::get(Int64Ty, 0),
+            ConstantInt::get(Int64Ty, 0)
+        });
+    }
     
     Builder.CreateBr(ExitBB);
     
@@ -141,10 +164,10 @@ bool BanDump::runOnModule(Module &M) {
         errs() << "[DEBUG] BanDump: Injecting anti-dump protection\n";
     }
 
-    Function *MainFunc = M.getFunction("main");
-    if (!MainFunc || MainFunc->isDeclaration() || MainFunc->empty()) {
-        return false;
-    }
+    // scope=call（默认）下，若注入点是加载期 ELF ctor，就不在 ctor 里直接
+    // prctl(PR_SET_DUMPABLE,0)；ctor 内仅保留 mlockall/setrlimit 这类进程内
+    // 低副作用操作。是否落在 main/JNI_OnLoad 入口由入口策略决定。
+    BanDumpInMainEntry = DetectUtils::usesMainEntry(M);
 
     // 创建保护函数
     Function *ProtectFunc = createBanDumpFunc(M);
@@ -152,8 +175,8 @@ bool BanDump::runOnModule(Module &M) {
     // 配置选项
     DetectOptions opts = DetectOptions::create(false);
     
-    // 注入到main函数
-    return DetectUtils::injectToMain(M, ProtectFunc, opts);
+    // 注入到模块入口：main / ELF ctor(.init_array) / JNI_OnLoad
+    return DetectUtils::injectToEntry(M, ProtectFunc, opts);
 }
 
 ModulePass *llvm::createBanDumpPass() {

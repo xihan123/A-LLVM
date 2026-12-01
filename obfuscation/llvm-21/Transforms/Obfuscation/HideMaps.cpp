@@ -126,6 +126,9 @@ Function* HideMaps::createHideMapsFunc(Module &M) {
     Constant *MapsPath = makeString("/proc/self/maps");
     Constant *FsType = makeString("none");
     
+    // App 沙箱内写 /data/local/tmp 与 mount --bind /proc/self/maps 通常必然
+    // 失败（EPERM/EACCES）：mount 返回值直接丢弃，绝不 abort/exit，
+    // 也不阻塞后续检测流程；加载期 ctor 里执行同样安全。
     // MS_BIND = 4096
     Value *MountFlags = ConstantInt::get(Type::getInt64Ty(Ctx), 4096);
     
@@ -146,19 +149,15 @@ bool HideMaps::runOnModule(Module &M) {
         errs() << "[DEBUG] HideMaps: Injecting hide maps protection\n";
     }
 
-    Function *MainFunc = M.getFunction("main");
-    if (!MainFunc || MainFunc->isDeclaration() || MainFunc->empty()) {
-        return false;
-    }
-
     // 创建保护函数
     Function *ProtectFunc = createHideMapsFunc(M);
     
     // 配置选项
     DetectOptions opts = DetectOptions::create(false);
     
-    // 注入到main函数
-    return DetectUtils::injectToMain(M, ProtectFunc, opts);
+    // 注入到模块入口：main / ELF ctor(.init_array) / JNI_OnLoad
+    // 由 -irobf-detect-entry=auto|main|ctor|jni 决定（默认 auto，.so 走 ctor）
+    return DetectUtils::injectToEntry(M, ProtectFunc, opts);
 }
 
 ModulePass *llvm::createHideMapsPass() {

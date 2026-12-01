@@ -304,11 +304,6 @@ bool VmProtectDetect::runOnModule(Module &M) {
         errs() << "[DEBUG] VmProtectDetect: Injecting VM detection\n";
     }
 
-    Function *MainFunc = M.getFunction("main");
-    if (!MainFunc || MainFunc->isDeclaration() || MainFunc->empty()) {
-        return false;
-    }
-
     // 使用公共模块创建报告函数
     Function *ReportAndKillFunc = DetectUtils::createReportAndKillFunc(M, "VM/Emulator");
     
@@ -316,14 +311,10 @@ bool VmProtectDetect::runOnModule(Module &M) {
     Function *CheckFunc = createVMCheckFunc(M, ReportAndKillFunc);
     Function *CpuinfoCheckFunc = createCpuinfoCheckFunc(M, ReportAndKillFunc);
 
-    BasicBlock &EntryBB = MainFunc->getEntryBlock();
-    IRBuilder<> Builder(&EntryBB, EntryBB.getFirstInsertionPt());
-
-    // 注入检测调用
-    Builder.CreateCall(CheckFunc);
-    Builder.CreateCall(CpuinfoCheckFunc);
-
-    return true;
+    // 注入到模块入口（main / ELF ctor / JNI_OnLoad，由 -irobf-detect-entry 决定）
+    Function *Checks[] = {CheckFunc, CpuinfoCheckFunc};
+    DetectOptions opts = DetectOptions::create(false);
+    return DetectUtils::injectCallsToEntry(M, Checks, opts);
 }
 
 ModulePass *llvm::createVmProtectDetectPass() {

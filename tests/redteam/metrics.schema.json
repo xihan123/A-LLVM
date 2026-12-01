@@ -1,0 +1,158 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Deterministic single-sample ELF metrics, version 1",
+  "description": "Validated by a deliberately limited standard-library validator; not a CI aggregate envelope. No timestamps. Rates use 1024-byte KiB. All JSON numbers must be finite.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "sample", "function_surface", "code_density", "entropy", "imports", "strings", "symbols"],
+  "properties": {
+    "schema_version": {"type": "integer", "const": 1},
+    "sample": {
+      "type": "object", "additionalProperties": false,
+      "required": ["filename", "sha256", "size_bytes", "elf_class", "byte_order", "machine", "architecture"],
+      "properties": {
+        "filename": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "minLength": 64, "maxLength": 64},
+        "size_bytes": {"type": "integer", "minimum": 1},
+        "elf_class": {"type": "integer", "enum": [32, 64]},
+        "byte_order": {"type": "string", "enum": ["little", "big"]},
+        "machine": {"type": "integer", "minimum": 0, "maximum": 65535},
+        "architecture": {"type": "string", "enum": ["aarch64", "other"]}
+      }
+    },
+    "function_surface": {
+      "type": "object", "additionalProperties": false,
+      "required": ["method", "confidence", "fde_count", "function_count", "median_function_size_bytes", "executable_sections", "eh_frame_hdr"],
+      "properties": {
+        "method": {"type": "string", "enum": ["eh_frame", "linear_scan"]},
+        "confidence": {"type": "string", "enum": ["high", "low"]},
+        "fde_count": {"type": "integer", "minimum": 0},
+        "function_count": {"type": "integer", "minimum": 0},
+        "median_function_size_bytes": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+        "executable_sections": {
+          "type": "array",
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["name", "address", "size_bytes", "fde_count", "function_count"],
+            "properties": {
+              "name": {"type": "string"},
+              "address": {"type": "integer", "minimum": 0},
+              "size_bytes": {"type": "integer", "minimum": 1},
+              "fde_count": {"type": "integer", "minimum": 0},
+              "function_count": {"type": "integer", "minimum": 0}
+            }
+          }
+        },
+        "eh_frame_hdr": {
+          "type": "object", "additionalProperties": false,
+          "required": ["present", "version", "eh_frame_pointer_encoding", "fde_count_encoding", "table_encoding", "eh_frame_address", "header_fde_count", "table_entry_count", "count_matches_fdes", "table_matches_fdes"],
+          "properties": {
+            "present": {"type": "boolean"},
+            "version": {"anyOf": [{"type": "integer", "const": 1}, {"type": "null"}]},
+            "eh_frame_pointer_encoding": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": "null"}]},
+            "fde_count_encoding": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": "null"}]},
+            "table_encoding": {"anyOf": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": "null"}]},
+            "eh_frame_address": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "header_fde_count": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "table_entry_count": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "count_matches_fdes": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+            "table_matches_fdes": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+          }
+        }
+      }
+    },
+    "code_density": {
+      "type": "object", "additionalProperties": false,
+      "required": ["executable_bytes", "function_count", "bytes_per_function", "aarch64"],
+      "properties": {
+        "executable_bytes": {"type": "integer", "minimum": 0},
+        "function_count": {"type": "integer", "minimum": 0},
+        "bytes_per_function": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+        "aarch64": {
+          "type": "object", "additionalProperties": false,
+          "required": ["supported", "bl_count", "blr_count", "br_count", "bl_per_kib", "blr_per_kib", "br_per_kib"],
+          "properties": {
+            "supported": {"type": "boolean"},
+            "bl_count": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "blr_count": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "br_count": {"anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}]},
+            "bl_per_kib": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+            "blr_per_kib": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]},
+            "br_per_kib": {"anyOf": [{"type": "number", "minimum": 0}, {"type": "null"}]}
+          }
+        }
+      }
+    },
+    "entropy": {
+      "type": "object", "additionalProperties": false,
+      "required": ["window_size_bytes", "high_entropy_threshold", "denominator", "file_bytes", "window_count", "mean_bits_per_byte", "max_bits_per_byte", "high_entropy_bytes", "high_entropy_byte_fraction", "windows"],
+      "properties": {
+        "window_size_bytes": {"type": "integer", "const": 4096},
+        "high_entropy_threshold": {"type": "number", "const": 7.5},
+        "denominator": {"type": "string", "const": "file_bytes"},
+        "file_bytes": {"type": "integer", "minimum": 1},
+        "window_count": {"type": "integer", "minimum": 1},
+        "mean_bits_per_byte": {"type": "number", "minimum": 0, "maximum": 8},
+        "max_bits_per_byte": {"type": "number", "minimum": 0, "maximum": 8},
+        "high_entropy_bytes": {"type": "integer", "minimum": 0},
+        "high_entropy_byte_fraction": {"type": "number", "minimum": 0, "maximum": 1},
+        "windows": {
+          "type": "array", "minItems": 1,
+          "items": {
+            "type": "object", "additionalProperties": false,
+            "required": ["offset", "size_bytes", "shannon_bits_per_byte"],
+            "properties": {
+              "offset": {"type": "integer", "minimum": 0},
+              "size_bytes": {"type": "integer", "minimum": 1, "maximum": 4096},
+              "shannon_bits_per_byte": {"type": "number", "minimum": 0, "maximum": 8}
+            }
+          }
+        }
+      }
+    },
+    "imports": {
+      "type": "object", "additionalProperties": false,
+      "required": ["total_count", "unique_count", "names", "by_family"],
+      "properties": {
+        "total_count": {"type": "integer", "minimum": 0},
+        "unique_count": {"type": "integer", "minimum": 0},
+        "names": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "by_family": {
+          "type": "object", "additionalProperties": false,
+          "required": ["ptrace", "fork", "inotify", "memfd", "prctl", "kill", "stat", "lstat", "access"],
+          "properties": {
+            "ptrace": {"type": "integer", "minimum": 0},
+            "fork": {"type": "integer", "minimum": 0},
+            "inotify": {"type": "integer", "minimum": 0},
+            "memfd": {"type": "integer", "minimum": 0},
+            "prctl": {"type": "integer", "minimum": 0},
+            "kill": {"type": "integer", "minimum": 0},
+            "stat": {"type": "integer", "minimum": 0},
+            "lstat": {"type": "integer", "minimum": 0},
+            "access": {"type": "integer", "minimum": 0}
+          }
+        }
+      }
+    },
+    "strings": {
+      "type": "object", "additionalProperties": false,
+      "required": ["minimum_length", "total_count", "business_plaintext_count", "excluded_runtime_count", "business_filter", "heuristic_description"],
+      "properties": {
+        "minimum_length": {"type": "integer", "const": 4},
+        "total_count": {"type": "integer", "minimum": 0},
+        "business_plaintext_count": {"type": "integer", "minimum": 0},
+        "excluded_runtime_count": {"type": "integer", "minimum": 0},
+        "business_filter": {"type": "string", "const": "heuristic"},
+        "heuristic_description": {"type": "string", "minLength": 1}
+      }
+    },
+    "symbols": {
+      "type": "object", "additionalProperties": false,
+      "required": ["dynsym_defined_func_count", "has_symtab"],
+      "properties": {
+        "dynsym_defined_func_count": {"type": "integer", "minimum": 0},
+        "has_symtab": {"type": "boolean"}
+      }
+    }
+  }
+}

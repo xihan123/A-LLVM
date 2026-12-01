@@ -86,7 +86,7 @@ def main():
             'Clang resource directory must contain include and belong to the supplied NDK: ' + str(resource)
         report['resourceDirectory'] = str(resource)
         common = [str(clang), '--target=aarch64-linux-android26', '--sysroot=' + str(base / 'sysroot'),
-                  '-resource-dir=' + str(resource), '-fPIC']
+                  '-resource-dir=' + str(resource), '-fPIC'] + flags(['-irobf-detect-entry=main'])
         library, declared, entry = (here / name for name in ('library.c', 'declared-main.c', 'main.c'))
         for optimization in ('-O0', '-O2'):
             for source in (library, entry):

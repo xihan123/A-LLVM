@@ -18,6 +18,7 @@
 #ifndef LLVM_TRANSFORMS_OBFUSCATION_DETECTUTILS_H
 #define LLVM_TRANSFORMS_OBFUSCATION_DETECTUTILS_H
 
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -84,15 +85,6 @@ public:
     /// @return 创建的检测函数
     static Function* createTracerPidCheckFunc(Module &M, Function *reportFunc);
 
-    /// 创建ptrace自附加反调试函数
-    /// 原理：fork子进程 -> 子进程PTRACE_TRACEME -> 父进程作为tracer
-    ///       execv后trace关系保持，外部进程无法再ptrace附加
-    ///       后台线程持续监控子进程TracerPid，若为0则kill子进程并退出
-    /// @param M 模块
-    /// @param reportFunc 报告函数
-    /// @return 创建的启动函数
-    static Function* createPtraceSelfAttachFunc(Module &M, Function *reportFunc);
-
     /// 创建环境变量校验函数（配合linker壳使用）
     /// 原理：壳程序在execv前设置环境变量 lc=<随机32位字符串>
     ///       检测代码读取getenv("lc")并与内嵌密钥比较
@@ -126,12 +118,44 @@ public:
     /// @return 字符串指针
     static Constant* createGlobalString(Module &M, const std::string &str, const std::string &name);
     
-    /// 注入检测代码到main函数
+    /// 注入检测代码到main函数（仅对含 main 定义的可执行文件有效）
     /// @param M 模块
     /// @param checkFunc 检测函数
     /// @param opts 配置选项
     /// @return 是否成功
     static bool injectToMain(Module &M, Function *checkFunc, const DetectOptions &opts);
+
+    /// 注入检测代码到模块入口（.so 友好）
+    /// 策略由 -irobf-detect-entry=auto|main|ctor|jni 控制（默认 auto）：
+    ///   auto -> 有已定义的 main 时插到 main 入口，否则退回 ELF 构造器(.init_array)
+    ///   main -> 旧行为，只在有 main 定义时注入
+    ///   ctor -> 强制使用 ELF 构造器（优先级 104，避开 selfcheck/certbind/cse）
+    ///   jni  -> 优先插到 JNI_OnLoad 入口，没有则退回 ELF 构造器
+    /// @param M 模块
+    /// @param checkFunc 检测函数
+    /// @param opts 配置选项
+    /// @return 是否成功注入
+    static bool injectToEntry(Module &M, Function *checkFunc, const DetectOptions &opts);
+
+    /// 当前策略下是否会注入到函数入口（main / JNI_OnLoad）而非 ELF 构造器
+    /// 用于需要区分"加载期 ctor"与"应用入口"的 pass（如 BanDump 的 prctl 时机）
+    /// @param M 模块
+    /// @return true 表示会走 main/JNI_OnLoad 入口
+    static bool usesMainEntry(Module &M);
+
+    /// 尝试把检测调用插到 JNI_OnLoad 入口（存在定义时）
+    /// @param M 模块
+    /// @param checks 检测函数列表
+    /// @param opts 配置选项
+    /// @return 是否成功
+    static bool injectToJNILoad(Module &M, ArrayRef<Function *> checks, const DetectOptions &opts);
+
+    /// 一次注入多个检测调用到模块入口（同 injectToEntry 的策略）
+    /// @param M 模块
+    /// @param checks 检测函数列表（按顺序调用）
+    /// @param opts 配置选项
+    /// @return 是否成功注入
+    static bool injectCallsToEntry(Module &M, ArrayRef<Function *> checks, const DetectOptions &opts);
     
     /// 创建线程属性随机化函数
     /// @param M 模块

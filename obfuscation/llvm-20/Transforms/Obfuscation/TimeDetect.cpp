@@ -139,11 +139,6 @@ bool TimeDetect::runOnModule(Module &M) {
         errs() << "[DEBUG] TimeDetect: Injecting time detection\n";
     }
 
-    Function *MainFunc = M.getFunction("main");
-    if (!MainFunc || MainFunc->isDeclaration() || MainFunc->empty()) {
-        return false;
-    }
-
     // 使用公共模块创建报告函数
     Function *ReportAndKillFunc = DetectUtils::createReportAndKillFunc(M, "Time-based Debugger");
     
@@ -153,8 +148,8 @@ bool TimeDetect::runOnModule(Module &M) {
     // 配置选项
     DetectOptions opts = DetectOptions::create(false);
     
-    // 注入到main函数
-    return DetectUtils::injectToMain(M, CheckFunc, opts);
+    // 注入到模块入口（main / ELF ctor / JNI_OnLoad，由 -irobf-detect-entry 决定）
+    return DetectUtils::injectToEntry(M, CheckFunc, opts);
 }
 
 ModulePass *llvm::createTimeDetectPass() {

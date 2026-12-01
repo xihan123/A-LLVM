@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Obfuscation/FakeMaps.h"
+#include "llvm/Transforms/Obfuscation/DetectUtils.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Function.h"
@@ -158,18 +159,12 @@ Function* FakeMaps::createGenerateFakeMapsFunc(Module &M) {
 }
 
 bool FakeMaps::runOnModule(Module &M) {
-    Function *Main = M.getFunction("main");
-    if (!Main || Main->empty()) {
-        return false;
-    }
-    
     Function *GenerateFakeMaps = createGenerateFakeMapsFunc(M);
     
-    IRBuilder<> Builder(&Main->getEntryBlock());
-    Builder.SetInsertPoint(&*Main->getEntryBlock().getFirstInsertionPt());
-    Builder.CreateCall(GenerateFakeMaps);
-    
-    return true;
+    // 注入到模块入口：main / ELF ctor(.init_array) / JNI_OnLoad
+    // 由 -irobf-detect-entry=auto|main|ctor|jni 决定（默认 auto，.so 走 ctor）
+    DetectOptions opts = DetectOptions::create(false);
+    return DetectUtils::injectToEntry(M, GenerateFakeMaps, opts);
 }
 
 ModulePass *llvm::createFakeMapsPass() {
