@@ -22,8 +22,13 @@ on:
         type: choice
         options: [ "build", "repack" ]
         default: "build"
+      build_strategy:
+        description: "小型 Pass 改动自动增量；大型或构建配置改动全量编译"
+        type: choice
+        options: ["auto", "incremental", "full"]
+        default: "auto"
       use_snapshot:
-        description: "复用 LLVM 构建快照（验收前默认关闭；false 强制冷构建）"
+        description: "兼容旧选项：强制复用 LLVM 构建快照"
         type: boolean
         default: false
 
@@ -82,6 +87,7 @@ jobs:
       download_url: ${{ matrix.download_url }}
       patchset: ${{ matrix.patchset }}
       mode: ${{ inputs.mode || 'build' }}
+      build_strategy: ${{ inputs.build_strategy || 'auto' }}
       use_snapshot: ${{ inputs.use_snapshot == true }}
     secrets: inherit
 

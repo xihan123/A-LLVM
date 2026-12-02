@@ -8,7 +8,12 @@ on:
       ndk_tag: { description: "与 internal 同时留空则验证 LLVM 20/21；填写则验证指定 NDK", required: false, default: "" }
       internal: { description: "自定义 NDK 内部版本号；与 ndk_tag 同时填写", required: false, default: "" }
       targets: { description: "LLVM_TARGETS_TO_BUILD（需覆盖四 ABI）", required: false, default: "AArch64;ARM;X86" }
-      use_snapshot: { description: "复用双 Host 快照（验收前默认关闭）", type: boolean, default: false }
+      build_strategy:
+        description: "小型 Pass 改动自动增量；大型或构建配置改动全量编译"
+        type: choice
+        options: ["auto", "incremental", "full"]
+        default: "auto"
+      use_snapshot: { description: "兼容旧选项：强制复用双 Host 快照", type: boolean, default: false }
       snapshot_probe:
         description: "热构建样本"
         type: choice
@@ -83,6 +88,7 @@ jobs:
       host: ${{ matrix.host }}
       mode: build
       patchset: p5
+      build_strategy: ${{ inputs.build_strategy || 'auto' }}
       use_snapshot: ${{ inputs.use_snapshot == true }}
       snapshot_probe: ${{ inputs.snapshot_probe || 'none' }}
       targets: ${{ github.event.inputs.targets || 'AArch64;ARM;X86' }}

@@ -64,9 +64,9 @@ class SnapshotTest(unittest.TestCase):
             "source_commit": "b" * 40, "overlay_sha256": "c" * 64, "restore_started_at": 0,
         })
 
-    def validate(self, hit="true"):
+    def validate(self, hit="true", matched_key="", head=""):
         with contextlib.redirect_stdout(io.StringIO()):
-            snapshot.validate(argparse.Namespace(cache_hit=hit))
+            snapshot.validate(argparse.Namespace(cache_hit=hit, cache_matched_key=matched_key, head=head))
         return snapshot.read_json(snapshot.STATE_DIR / "state.json")
 
     def test_complete_snapshot_is_reused(self):
@@ -118,6 +118,56 @@ class SnapshotTest(unittest.TestCase):
         self.write(snapshot.MANIFEST, b"not json")
         self.assertFalse(self.validate()["hit"])
 
+    def test_compatible_restore_prefix_accepts_and_validates_snapshot(self):
+        snapshot.seal()
+        prefix = snapshot.cache_key(self.identity) + "-"
+        state = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+        state.update(key=prefix + "d" * 40, restore_prefix=prefix)
+        snapshot.write_json(snapshot.STATE_DIR / "state.json", state)
+        result = self.validate("false", prefix + "c" * 40)
+        self.assertTrue(result["hit"])
+
+    def test_corrupt_snapshot_from_restore_prefix_falls_back(self):
+        snapshot.seal()
+        prefix = snapshot.cache_key(self.identity) + "-"
+        state = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+        state.update(key=prefix + "d" * 40, restore_prefix=prefix)
+        snapshot.write_json(snapshot.STATE_DIR / "state.json", state)
+        self.write("build/Pass.cpp.o", b"corrupt\n")
+        result = self.validate("false", prefix + "c" * 40)
+        self.assertFalse(result["hit"])
+        self.assertIn("contents or timestamps", result["reason"])
+
+    def test_restore_prefix_still_checks_manifest_identity(self):
+        snapshot.seal()
+        prefix = snapshot.cache_key(self.identity) + "-"
+        state = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+        state.update(key=prefix + "d" * 40, restore_prefix=prefix)
+        snapshot.write_json(snapshot.STATE_DIR / "state.json", state)
+        manifest = snapshot.read_json(snapshot.MANIFEST)
+        manifest["identity"]["base_commit"] = "d" * 40
+        snapshot.write_json(snapshot.MANIFEST, manifest)
+        result = self.validate("false", prefix + "c" * 40)
+        self.assertFalse(result["hit"])
+        self.assertIn("compatibility manifest", result["reason"])
+
+    def test_restore_from_source_requiring_cold_build_is_discarded(self):
+        snapshot.seal()
+        decision = {"incremental": False, "reason": "Pass header changed; cold build required"}
+        with mock.patch.object(snapshot, "classify_strategy", return_value=decision):
+            result = self.validate(head="e" * 40)
+        self.assertFalse(result["hit"])
+        self.assertIn("snapshot source requires a cold build", result["reason"])
+
+    def test_restore_without_source_commit_falls_back(self):
+        snapshot.seal()
+        manifest = snapshot.read_json(snapshot.MANIFEST)
+        manifest["origin"]["repository_commit"] = ""
+        snapshot.write_json(snapshot.MANIFEST, manifest)
+        result = self.validate(head="e" * 40)
+        self.assertFalse(result["hit"])
+        self.assertIn("origin commit is missing", result["reason"])
+
     def test_corrupt_inventory_falls_back(self):
         snapshot.seal()
         manifest = snapshot.read_json(snapshot.MANIFEST)
@@ -152,6 +202,7 @@ class SnapshotTest(unittest.TestCase):
         for field, value in (("base_commit", "d" * 40), ("root", "/another/root"),
                              ("host", "windows-x86_64"), ("image_version", "test-2"),
                              ("tools", {"clang": {"path": "/new/clang"}}),
+                             ("environment", {"CXXFLAGS": "-DNEW_CONFIG"}),
                              ("cmake_args", ["-DCMAKE_BUILD_TYPE=Debug"])):
             with self.subTest(field=field):
                 changed = copy.deepcopy(self.identity)
@@ -162,26 +213,36 @@ class SnapshotTest(unittest.TestCase):
         for name in ("obfuscation/llvm-21/registration.patch",
                      "obfuscation/llvm-21/Transforms/Obfuscation/CMakeLists.txt",
                      "obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp",
-                     "scripts/apply_overlay.sh", "scripts/sync_overlay.py", "scripts/build_snapshot.py", "host-tool", "python-tool"):
+                     "scripts/apply_overlay.sh", "scripts/sync_overlay.py", "scripts/build_snapshot.py",
+                     ".github/workflows/build.yml", "host-tool", "python-tool"):
             self.write(name, b"original")
         args = argparse.Namespace(base="a" * 40, major=21, targets="AArch64;ARM;X86", enabled=True,
-                                  host="linux-x86_64")
+                                  host="linux-x86_64", cache_salt="e" * 40)
         original_read = Path.read_text
+        output_file = self.root / "github-output.txt"
         with mock.patch.object(snapshot.platform, "system", return_value="Linux"), \
                 mock.patch.object(snapshot.platform, "machine", return_value="x86_64"), \
                 mock.patch.object(snapshot.shutil, "which", return_value=str(self.root / "host-tool")), \
                 mock.patch.object(snapshot.sys, "executable", str(self.root / "python-tool")), \
                 mock.patch.object(snapshot, "capture", return_value="GNU tar test"), \
                 mock.patch.object(Path, "read_text", autospec=True, side_effect=lambda p, **k: "Linux" if p.as_posix() == "/etc/os-release" else original_read(p, **k)), \
-                mock.patch.dict(os.environ, {"ImageOS": "ubuntu24", "ImageVersion": "20261015.1"}), \
+                mock.patch.dict(os.environ, {"ImageOS": "ubuntu24", "ImageVersion": "20261015.1",
+                                             "GITHUB_OUTPUT": str(output_file)}), \
                 contextlib.redirect_stdout(io.StringIO()):
             snapshot.prepare(args)
             first = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+            prepared_identity = snapshot.read_json(snapshot.STATE_DIR / "expected.json")
+            self.assertEqual(first["key"], snapshot.cache_key(prepared_identity, "e" * 40))
+            self.assertEqual(first["restore_prefix"], snapshot.cache_key(prepared_identity) + "-")
+            prepared_outputs = dict(line.split("=", 1) for line in output_file.read_text().splitlines())
+            self.assertEqual(prepared_outputs["key"], first["key"])
+            self.assertEqual(prepared_outputs["restore_prefix"], first["restore_prefix"])
             self.write("obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp", b"changed pass")
             with mock.patch.dict(os.environ, {"GITHUB_SHA": "e" * 40, "PATCHSET_VERSION": "p99"}):
                 snapshot.prepare(args)
             second = snapshot.read_json(snapshot.STATE_DIR / "state.json")
             self.assertEqual(first["key"], second["key"])
+            self.assertEqual(first["restore_prefix"], second["restore_prefix"])
             self.assertNotEqual(first["overlay_sha256"], second["overlay_sha256"])
             for filename in ("obfuscation/llvm-21/registration.patch",
                              "obfuscation/llvm-21/Transforms/Obfuscation/CMakeLists.txt", "host-tool", "python-tool"):
@@ -193,7 +254,13 @@ class SnapshotTest(unittest.TestCase):
             self.write("another-python", (self.root / "python-tool").read_bytes())
             with mock.patch.object(snapshot.sys, "executable", str(self.root / "another-python")):
                 snapshot.prepare(args)
-            self.assertNotEqual(second["key"], snapshot.read_json(snapshot.STATE_DIR / "state.json")["key"])
+                before_new_salt = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+                self.assertNotEqual(second["key"], before_new_salt["key"])
+                args.cache_salt = "f" * 40
+                snapshot.prepare(args)
+                salted = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+            self.assertNotEqual(before_new_salt["key"], salted["key"])
+            self.assertEqual(salted["restore_prefix"], before_new_salt["restore_prefix"])
 
     def test_failed_build_is_recorded_and_propagated(self):
         result = snapshot.run_timed("compile", [sys.executable, "-c", "raise SystemExit(13)"])
@@ -259,6 +326,7 @@ class SnapshotTest(unittest.TestCase):
         for name in ("obfuscation/llvm-21/registration.patch",
                      "obfuscation/llvm-21/Transforms/Obfuscation/CMakeLists.txt",
                      "scripts/apply_overlay.sh", "scripts/sync_overlay.py", "scripts/build_snapshot.py",
+                     ".github/workflows/build.yml",
                      "host-tool", "python-tool", "link.exe", "lib.exe"):
             self.write(name, b"original")
         environment = {name: "fixture" for name in (
@@ -278,7 +346,7 @@ class SnapshotTest(unittest.TestCase):
             first = snapshot.read_json(snapshot.STATE_DIR / "expected.json")
             self.assertIn("cl", first["tools"])
             self.assertNotIn("-DLLVM_USE_LINKER=lld", first["cmake_args"])
-            for variable in ("WindowsSDKVersion", "VCToolsVersion", "LIB", "INCLUDE"):
+            for variable in ("WindowsSDKVersion", "VCToolsVersion", "LIB", "INCLUDE", "CXXFLAGS"):
                 with mock.patch.dict(os.environ, {variable: "changed"}):
                     snapshot.prepare(args)
                     self.assertNotEqual(snapshot.cache_key(first),
@@ -314,6 +382,164 @@ class SnapshotTest(unittest.TestCase):
             self.skipTest(f"symlinks unavailable: {error}")
         snapshot.discard(self.root)
         self.assertEqual((outside / "data").read_bytes(), b"keep")
+
+
+class StrategyTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="snapshot strategy ")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.original_cwd = Path.cwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, self.original_cwd)
+        self.git_environment = mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"})
+        self.git_environment.start()
+        self.addCleanup(self.git_environment.stop)
+        self.git("init", "-q")
+        self.git("config", "user.name", "Snapshot tests")
+        self.git("config", "user.email", "snapshot-tests@example.invalid")
+        self.git("config", "commit.gpgsign", "false")
+        self.base = self.commit("base")
+
+    def git(self, *args):
+        result = subprocess.run(["git", *args], cwd=self.root, check=False,
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
+        return result.stdout.strip()
+
+    def commit(self, message):
+        self.git("add", "-A")
+        self.git("commit", "--allow-empty", "-m", message)
+        return self.git("rev-parse", "HEAD")
+
+    def change(self, files):
+        for name, content in files.items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        return self.commit("change")
+
+    def classify(self, head, request="auto", base=None):
+        return snapshot.classify_strategy(base or self.base, head, request, self.root)
+
+    def test_small_pass_change_and_three_physical_copies_are_incremental(self):
+        copies = (
+            "obfuscation/llvm-20/Transforms/Obfuscation/Pass.cpp",
+            "obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp",
+            "llvm-project/llvm/lib/Transforms/Obfuscation/Pass.cpp",
+        )
+        for name in copies:
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("int pass_value;\n", encoding="utf-8")
+        self.base = self.commit("add pass copies")
+        head = self.change({name: "int pass_value;\n// small edit\n" for name in copies})
+        result = self.classify(head)
+        self.assertTrue(result["incremental"])
+        self.assertEqual(result["changed_files"], 1)
+        self.assertEqual(result["changed_lines"], 3)
+
+    def test_more_than_six_logical_files_requires_full_build(self):
+        files = {f"obfuscation/llvm-21/Transforms/Obfuscation/Pass{i}.cpp": "int value;\n"
+                 for i in range(7)}
+        result = self.classify(self.change(files))
+        self.assertFalse(result["incremental"])
+        self.assertIn("too many changed pass files", result["reason"])
+        self.assertEqual(result["changed_files"], 7)
+
+    def test_more_than_1200_changed_lines_requires_full_build(self):
+        content = "".join(f"int value{i};\n" for i in range(1201))
+        result = self.classify(self.change({"obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp": content}))
+        self.assertFalse(result["incremental"])
+        self.assertIn("too many changed lines", result["reason"])
+        self.assertEqual(result["changed_lines"], 1201)
+
+    def test_build_configuration_script_workflow_and_registration_changes_require_full(self):
+        paths = (
+            "obfuscation/llvm-21/registration.patch",
+            "obfuscation/llvm-21/Transforms/Obfuscation/CMakeLists.txt",
+            "obfuscation/llvm-21/Transforms/Obfuscation/ObfuscationPlugin.cpp",
+            "scripts/build_clang_local.sh",
+            ".github/workflows/build.yml",
+        )
+        for name in paths:
+            with self.subTest(path=name):
+                head = self.change({name: "changed\n"})
+                self.assertFalse(self.classify(head)["incremental"])
+                self.base = head
+
+    def test_pass_header_change_requires_cold_build(self):
+        head = self.change({"obfuscation/llvm-21/Transforms/Obfuscation/Pass.h": "// changed\n"})
+        result = self.classify(head)
+        self.assertFalse(result["incremental"])
+        self.assertIn("Pass header changed", result["reason"])
+
+    def test_new_and_deleted_pass_headers_require_cold_build(self):
+        path = self.root / "obfuscation/llvm-21/Transforms/Obfuscation/Pass.inc"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("// existing\n", encoding="utf-8")
+        self.base = self.commit("add existing header")
+        path.unlink()
+        deleted = self.commit("delete header")
+        result = self.classify(deleted)
+        self.assertFalse(result["incremental"])
+        self.assertIn("Pass header changed", result["reason"])
+
+    def test_patchset_release_label_does_not_force_cold_build(self):
+        head = self.change({"config/patchset.env": "p99\n",
+                            "obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp": "// small edit\n"})
+        result = self.classify(head)
+        self.assertTrue(result["incremental"])
+        self.assertEqual(result["changed_files"], 1)
+
+    def test_docs_and_tests_are_ignored(self):
+        head = self.change({"README.md": "updated docs\n", "tests/example/test_case.py": "updated test\n"})
+        result = self.classify(head)
+        self.assertTrue(result["incremental"])
+        self.assertEqual(result["changed_files"], 0)
+        self.assertEqual(result["changed_lines"], 0)
+
+    def test_docs_and_tests_do_not_affect_small_pass_classification(self):
+        head = self.change({
+            "docs/design.md": "updated docs\n",
+            "tests/example/test_case.py": "updated test\n",
+            "obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp": "// changed\n",
+        })
+        result = self.classify(head)
+        self.assertTrue(result["incremental"])
+        self.assertEqual(result["changed_files"], 1)
+        self.assertEqual(result["changed_lines"], 1)
+
+    def test_unknown_base_fails_closed(self):
+        result = self.classify(self.base, base="f" * 40)
+        self.assertFalse(result["incremental"])
+        self.assertIn("unknown base commit", result["reason"])
+
+    def test_explicit_full_and_incremental_requests_override_auto_rules(self):
+        head = self.change({"scripts/build_clang_local.sh": "large config change\n"})
+        self.assertFalse(self.classify(head, "full")["incremental"])
+        forced = snapshot.classify_strategy("invalid", "invalid", "incremental", self.root)
+        self.assertTrue(forced["incremental"])
+        self.assertIn("explicitly requested", forced["reason"])
+
+    def test_git_diff_failure_fails_closed(self):
+        failure = type("Result", (), {"returncode": 1, "stdout": b""})()
+        with mock.patch.object(snapshot, "_resolve_commit", side_effect=["a" * 40, "b" * 40]), \
+                mock.patch.object(snapshot.subprocess, "run", return_value=failure):
+            result = self.classify(self.base)
+        self.assertFalse(result["incremental"])
+        self.assertEqual(result["reason"], "git diff failed")
+
+    def test_strategy_writes_github_outputs(self):
+        output_file = self.root / "github-output.txt"
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": str(output_file)}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            snapshot.strategy(argparse.Namespace(base="bad", head="bad", request="full"))
+        values = dict(line.split("=", 1) for line in output_file.read_text().splitlines())
+        self.assertEqual(values["incremental"], "false")
+        self.assertEqual(values["reason"], "full build explicitly requested")
+        self.assertEqual(values["changed_files"], "0")
 
 
 if __name__ == "__main__":

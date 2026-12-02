@@ -15,10 +15,23 @@ import sys
 import time
 
 
-FORMAT = 2
+FORMAT = 3
 STATE_DIR = Path(".snapshot")
 MANIFEST = ".llvm-build-snapshot.json"
 TREES = ("llvm-project", "build")
+INCREMENTAL_FILE_LIMIT = 6
+INCREMENTAL_LINE_LIMIT = 1200
+PASS_SUFFIXES = (".cpp", ".h", ".inc")
+PASS_HEADER_SUFFIXES = (".h", ".inc")
+COMPILE_ENVIRONMENT = (
+    "AR", "AS", "CC", "CFLAGS", "CMAKE_BUILD_TYPE", "CMAKE_CXX_COMPILER",
+    "CMAKE_CXX_COMPILER_LAUNCHER", "CMAKE_CXX_FLAGS", "CMAKE_C_FLAGS", "CMAKE_EXE_LINKER_FLAGS",
+    "CMAKE_GENERATOR", "CMAKE_GENERATOR_PLATFORM", "CMAKE_GENERATOR_TOOLSET", "CMAKE_LINKER",
+    "CMAKE_MAKE_PROGRAM", "CMAKE_MODULE_PATH", "CMAKE_PREFIX_PATH", "CMAKE_SHARED_LINKER_FLAGS",
+    "CMAKE_TOOLCHAIN_FILE", "CPPFLAGS", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "CXX",
+    "CXXFLAGS", "LD", "LDFLAGS", "LIBRARY_PATH", "LLVM_ENABLE_PROJECTS", "LLVM_TARGETS_TO_BUILD",
+    "LLVM_USE_LINKER", "NM", "RANLIB", "SDKROOT",
+)
 
 
 def read_json(path):
@@ -49,9 +62,15 @@ def output(name, value):
             stream.write(f"{name}={value}\n")
 
 
-def cache_key(identity):
+def cache_key(identity, salt=None):
     encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()
-    return f"llvm-build-v{FORMAT}-" + hashlib.sha256(encoded).hexdigest()
+    key = f"llvm-build-v{FORMAT}-" + hashlib.sha256(encoded).hexdigest()
+    return key if not salt else f"{key}-{salt}"
+
+
+def cache_restore_prefix(identity, salt=None):
+    key = cache_key(identity)
+    return f"{key}-" if salt else key
 
 
 def cmake_args(root, targets, tools, host="linux-x86_64"):
@@ -75,6 +94,9 @@ def prepare(args):
         raise ValueError(f"the snapshot requires a native {host} host")
     if not re.fullmatch(r"[0-9a-f]{40}", args.base):
         raise ValueError("an exact 40-character LLVM Base revision is required")
+    cache_salt = getattr(args, "cache_salt", None)
+    if cache_salt is not None and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", cache_salt):
+        raise ValueError("cache salt must be a full lowercase commit hash")
     root = Path.cwd().resolve()
     overlay = root / f"obfuscation/llvm-{args.major}"
     for path in (overlay / "registration.patch", overlay / "Transforms/Obfuscation/CMakeLists.txt"):
@@ -103,7 +125,7 @@ def prepare(args):
         raise ValueError("snapshot archives require GNU tar with PAX timestamp support")
     tools["python"] = {"path": Path(sys.executable).as_posix(), "resolved_path": Path(sys.executable).resolve().as_posix(),
                        "version": sys.version, "sha256": digest(sys.executable)}
-    environment = {}
+    environment = {name: os.environ.get(name, "") for name in COMPILE_ENVIRONMENT}
     if windows:
         for name in ("VCToolsInstallDir", "VCToolsVersion", "WindowsSdkDir", "WindowsSDKVersion",
                      "UniversalCRTSdkDir", "UCRTVersion", "INCLUDE", "LIB", "LIBPATH",
@@ -113,7 +135,8 @@ def prepare(args):
                 raise ValueError(f"missing MSVC/SDK environment: {name}")
     config_files = [overlay / "registration.patch", *overlay.rglob("CMakeLists.txt"),
                     *overlay.rglob("*.cmake"), root / "scripts/apply_overlay.sh",
-                    root / "scripts/sync_overlay.py", root / "scripts/build_snapshot.py"]
+                    root / "scripts/sync_overlay.py", root / "scripts/build_snapshot.py",
+                    root / ".github/workflows/build.yml"]
     identity = {
         "format": FORMAT, "base_commit": args.base, "llvm_major": args.major,
         "host": host, "architecture": "x86_64", "root": root.as_posix(),
@@ -132,7 +155,8 @@ def prepare(args):
         overlay_hash.update(path.relative_to(overlay).as_posix().encode() + b"\0")
         overlay_hash.update(bytes.fromhex(digest(path)))
     write_json(STATE_DIR / "expected.json", identity)
-    state = {"requested": args.enabled, "hit": False, "key": cache_key(identity),
+    state = {"requested": args.enabled, "hit": False, "key": cache_key(identity, cache_salt),
+             "restore_prefix": cache_restore_prefix(identity, cache_salt),
              "reason": "not restored" if args.enabled else "disabled",
              "source_commit": os.environ.get("GITHUB_SHA", capture("git", "rev-parse", "HEAD")),
              "overlay_sha256": overlay_hash.hexdigest(), "snapshot_origin": None,
@@ -140,6 +164,7 @@ def prepare(args):
              "restore_started_at": time.time()}
     write_json(STATE_DIR / "state.json", state)
     output("key", state["key"])
+    output("restore_prefix", state["restore_prefix"])
 
 
 def inventory(root):
@@ -238,11 +263,23 @@ def validate(args):
     state["restore_seconds"] = round(time.time() - state.pop("restore_started_at"), 3)
     started = time.monotonic()
     try:
-        if args.cache_hit != "true":
-            raise ValueError("exact cache key was not restored")
+        exact_hit = args.cache_hit == "true"
+        matched_key = getattr(args, "cache_matched_key", "") or ""
+        restore_prefix = state.get("restore_prefix", "")
+        prefix_hit = bool(restore_prefix and matched_key.startswith(restore_prefix))
+        if not exact_hit and not prefix_hit:
+            raise ValueError("no exact or compatible restore-prefix cache key was restored")
         manifest = read_json(root / MANIFEST)
         if not isinstance(manifest, dict) or manifest.get("identity") != expected:
             raise ValueError("snapshot compatibility manifest differs")
+        current_commit = getattr(args, "head", "")
+        source_commit = manifest.get("origin", {}).get("repository_commit", "")
+        if current_commit:
+            if not source_commit:
+                raise ValueError("snapshot origin commit is missing")
+            decision = classify_strategy(source_commit, current_commit, repo=root)
+            if not decision["incremental"]:
+                raise ValueError("snapshot source requires a cold build: " + decision["reason"])
         actual = inventory(root)
         saved = manifest.get("inventory")
         if not isinstance(saved, dict) or actual != saved:
@@ -353,17 +390,155 @@ def report(args):
             stream.write("\n".join(lines) + "\n")
 
 
+def _resolve_commit(repo, revision):
+    if not isinstance(revision, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", revision):
+        raise ValueError("revision is not a full commit hash")
+    result = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet", f"{revision}^{{commit}}"],
+        capture_output=True, text=True, encoding="utf-8", check=False)
+    resolved = result.stdout.strip().lower()
+    if result.returncode or resolved != revision:
+        raise ValueError("revision is unavailable as a commit")
+    return resolved
+
+
+def _logical_pass_file(path):
+    """Map the checked-in overlay and llvm-project copies to one source file."""
+    if path.endswith("/Transforms/Obfuscation/ObfuscationPlugin.cpp"):
+        return None
+    match = re.fullmatch(r"obfuscation/llvm-[0-9]+/Transforms/Obfuscation/(.+)", path)
+    if match:
+        logical = "Transforms/Obfuscation/" + match.group(1)
+    else:
+        match = re.fullmatch(r"obfuscation/llvm-[0-9]+/include/(.+)", path)
+        if match:
+            logical = "include/llvm/Transforms/Obfuscation/" + match.group(1)
+        else:
+            match = re.fullmatch(r"llvm-project/llvm/lib/Transforms/Obfuscation/(.+)", path)
+            if match:
+                logical = "Transforms/Obfuscation/" + match.group(1)
+            else:
+                match = re.fullmatch(r"llvm-project/llvm/include/llvm/Transforms/Obfuscation/(.+)", path)
+                if not match:
+                    return None
+                logical = "include/llvm/Transforms/Obfuscation/" + match.group(1)
+    return logical if Path(logical).suffix in PASS_SUFFIXES else None
+
+
+def _is_ignored_change(path):
+    parts = path.split("/")
+    return ("tests" in parts or "test" in parts or "docs" in parts or
+            path.lower().endswith(".md") or path == "config/patchset.env")
+
+
+def classify_strategy(base, head, request="auto", repo=None):
+    """Conservatively decide whether a compatible LLVM build can be reused."""
+    if request == "full":
+        return {"incremental": False, "reason": "full build explicitly requested",
+                "changed_files": 0, "changed_lines": 0}
+    if request == "incremental":
+        return {"incremental": True, "reason": "incremental build explicitly requested",
+                "changed_files": 0, "changed_lines": 0}
+    if request != "auto":
+        raise ValueError("request must be auto, full, or incremental")
+
+    repo = Path(repo or Path.cwd()).resolve()
+    try:
+        base_commit = _resolve_commit(repo, base)
+    except (OSError, ValueError) as error:
+        return {"incremental": False, "reason": f"unknown base commit: {error}",
+                "changed_files": 0, "changed_lines": 0}
+    try:
+        head_commit = _resolve_commit(repo, head)
+    except (OSError, ValueError) as error:
+        return {"incremental": False, "reason": f"unknown head commit: {error}",
+                "changed_files": 0, "changed_lines": 0}
+
+    try:
+        diff = subprocess.run(
+            ["git", "-C", str(repo), "diff", "--no-ext-diff", "--no-renames", "--numstat", "-z",
+             base_commit, head_commit, "--"], capture_output=True, check=False)
+    except OSError:
+        return {"incremental": False, "reason": "git diff could not be started",
+                "changed_files": 0, "changed_lines": 0}
+    if diff.returncode:
+        return {"incremental": False, "reason": "git diff failed",
+                "changed_files": 0, "changed_lines": 0}
+
+    logical_files = set()
+    changed_lines = 0
+    try:
+        records = diff.stdout.split(b"\0")
+        for record in records:
+            if not record:
+                continue
+            fields = record.split(b"\t", 2)
+            if len(fields) != 3:
+                raise ValueError("malformed git numstat output")
+            additions, deletions, raw_path = fields
+            path = os.fsdecode(raw_path)
+            if _is_ignored_change(path):
+                continue
+            logical = _logical_pass_file(path)
+            if logical is None:
+                return {"incremental": False, "reason": "build-affecting or unclassified path changed",
+                        "changed_files": len(logical_files), "changed_lines": changed_lines}
+            if additions == b"-" or deletions == b"-":
+                return {"incremental": False, "reason": "binary pass source changed",
+                        "changed_files": len(logical_files), "changed_lines": changed_lines}
+            changed_lines += int(additions) + int(deletions)
+            if Path(logical).suffix in PASS_HEADER_SUFFIXES:
+                return {"incremental": False, "reason": "Pass header changed; cold build required",
+                        "changed_files": len(logical_files) + 1, "changed_lines": changed_lines}
+            logical_files.add(logical)
+    except (ValueError, UnicodeError):
+        return {"incremental": False, "reason": "git diff output could not be classified",
+                "changed_files": len(logical_files), "changed_lines": changed_lines}
+
+    file_count = len(logical_files)
+    if file_count > INCREMENTAL_FILE_LIMIT:
+        reason = f"too many changed pass files: {file_count} (limit {INCREMENTAL_FILE_LIMIT})"
+        incremental = False
+    elif changed_lines > INCREMENTAL_LINE_LIMIT:
+        reason = f"too many changed lines: {changed_lines} (limit {INCREMENTAL_LINE_LIMIT})"
+        incremental = False
+    elif file_count == 0:
+        reason = "no build-affecting source changes"
+        incremental = True
+    else:
+        reason = f"pass-only change: {file_count} logical files, {changed_lines} changed lines"
+        incremental = True
+    return {"incremental": incremental, "reason": reason,
+            "changed_files": file_count, "changed_lines": changed_lines}
+
+
+def strategy(args):
+    result = classify_strategy(args.base, args.head, args.request)
+    output("incremental", str(result["incremental"]).lower())
+    output("reason", result["reason"])
+    output("changed_files", result["changed_files"])
+    output("changed_lines", result["changed_lines"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
+    strategy_parser = sub.add_parser("strategy", help="classify the commit range for snapshot reuse")
+    strategy_parser.add_argument("--base", required=True)
+    strategy_parser.add_argument("--head", required=True)
+    strategy_parser.add_argument("--request", choices=("auto", "full", "incremental"), default="auto")
     prepare_parser = sub.add_parser("prepare")
     prepare_parser.add_argument("--base", required=True)
+    prepare_parser.add_argument("--cache-salt")
     prepare_parser.add_argument("--major", required=True, type=int)
     prepare_parser.add_argument("--targets", required=True)
     prepare_parser.add_argument("--host", choices=("linux-x86_64", "windows-x86_64"),
                                 default="windows-x86_64" if os.name == "nt" else "linux-x86_64")
     prepare_parser.add_argument("--enabled", action="store_true")
-    sub.add_parser("validate").add_argument("--cache-hit", default="false")
+    validate_parser = sub.add_parser("validate")
+    validate_parser.add_argument("--cache-hit", default="false")
+    validate_parser.add_argument("--cache-matched-key", default="")
+    validate_parser.add_argument("--head", default="")
     sub.add_parser("seal")
     sub.add_parser("configure")
     run_parser = sub.add_parser("run")
@@ -372,7 +547,9 @@ def main():
     sub.add_parser("report").add_argument("--save-outcome", default="skipped")
     args = parser.parse_args()
     try:
-        if args.action == "prepare":
+        if args.action == "strategy":
+            strategy(args)
+        elif args.action == "prepare":
             prepare(args)
         elif args.action == "validate":
             validate(args)

@@ -12,7 +12,8 @@ on:
       patchset: { type: string, default: "" }
       mode: { type: string, default: "build" } # build=自建clang并混淆; repack=原样重打包
       targets: { type: string, default: "AArch64;ARM;X86" } # 四个主流 Android ABI 所需后端
-      use_snapshot: { type: boolean, default: false } # 四组热构建验收前保持关闭
+      build_strategy: { type: string, default: "auto" } # auto=小改动增量，大改动冷构建
+      use_snapshot: { type: boolean, default: false } # 兼容旧调用；true 强制增量/快照
       snapshot_probe: { type: string, default: "none" } # 非发布性能验证：none / strings / vmp / multi
   workflow_dispatch:
     inputs:
@@ -30,7 +31,12 @@ on:
       patchset: { description: "patchset（留空则 tag 不含后缀）", required: false, default: "" }
       mode: { description: "build / repack", required: false, default: "build" }
       targets: { description: "LLVM_TARGETS_TO_BUILD（默认覆盖四个主流 Android ABI）", required: false, default: "AArch64;ARM;X86" }
-      use_snapshot: { description: "复用 LLVM 构建快照（双 Host，验收前默认关闭）", type: boolean, default: false }
+      build_strategy:
+        description: "LLVM 构建策略：小型 Pass 源码改动自动增量，大改动冷构建"
+        type: choice
+        options: ["auto", "incremental", "full"]
+        default: "auto"
+      use_snapshot: { description: "兼容旧选项：强制复用 LLVM 构建快照", type: boolean, default: false }
       snapshot_probe:
         description: "非发布热构建样本（仅追加注释，强制真实 Pass 重编）"
         type: choice
@@ -60,10 +66,47 @@ jobs:
       PATCHSET_VERSION: ${{ inputs.patchset }}
       DOWNLOAD_URL: ${{ inputs.download_url }}
       LLVM_TARGETS: ${{ inputs.targets }}
-      USE_SNAPSHOT: ${{ inputs.use_snapshot && 'true' || 'false' }}
       SNAPSHOT_PROBE: ${{ inputs.snapshot_probe || 'none' }}
     steps:
     - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
+
+    - name: 选择 LLVM 全量或增量构建
+      if: ${{ inputs.mode == 'build' }}
+      id: build_strategy
+      env:
+        BUILD_STRATEGY: ${{ inputs.build_strategy || 'auto' }}
+        FORCE_SNAPSHOT: ${{ inputs.use_snapshot && 'true' || 'false' }}
+        SNAPSHOT_PROBE: ${{ inputs.snapshot_probe || 'none' }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        EVENT_NAME: ${{ github.event_name }}
+        EVENT_BEFORE: ${{ github.event.before || '' }}
+        PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+        CURRENT_REF: ${{ github.ref }}
+        CURRENT_SHA: ${{ github.sha }}
+      run: |
+        set -euo pipefail
+        REQUESTED="$BUILD_STRATEGY"
+        if [ "$FORCE_SNAPSHOT" = true ]; then
+          [ "$REQUESTED" != full ] || { echo "::error::full 策略不能同时强制快照"; exit 1; }
+          REQUESTED=incremental
+        fi
+        if [ "$SNAPSHOT_PROBE" != none ]; then
+          [ "$REQUESTED" != full ] || { echo "::error::性能样本不能与 full 策略同时使用"; exit 1; }
+          REQUESTED=incremental
+        fi
+        BASE_SHA=""
+        if [ -n "$PR_BASE_SHA" ]; then
+          BASE_SHA="$PR_BASE_SHA"
+        elif [ "$EVENT_NAME" = push ] && [ "$CURRENT_REF" = "refs/heads/$DEFAULT_BRANCH" ] && \
+             [ -n "$EVENT_BEFORE" ] && [[ ! "$EVENT_BEFORE" =~ ^0+$ ]]; then
+          BASE_SHA="$EVENT_BEFORE"
+        else
+          BASE_SHA="$(git merge-base "$CURRENT_SHA" "origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
+        fi
+        python scripts/build_snapshot.py strategy --request "$REQUESTED" \
+          --base "$BASE_SHA" --head "$CURRENT_SHA" | tee -a "$GITHUB_OUTPUT"
 
     - name: 自动获取所选通道的最新 NDK
       if: ${{ inputs.ndk_tag == '' && inputs.internal == '' }}
@@ -98,6 +141,8 @@ jobs:
         echo "OUR_TAG=$OUR_TAG" >> "$GITHUB_ENV"
 
     - name: 校验 host
+      env:
+        USE_SNAPSHOT: ${{ steps.build_strategy.outputs.incremental || 'false' }}
       run: |
         case "$MODE" in
           build|repack) ;;
@@ -214,29 +259,37 @@ jobs:
     - name: 计算构建配置与快照精确键
       if: ${{ inputs.mode == 'build' }}
       id: snapshot_key
+      env:
+        USE_SNAPSHOT: ${{ steps.build_strategy.outputs.incremental || 'false' }}
       run: |
         SNAPSHOT_ARGS=()
         if [ "$USE_SNAPSHOT" = true ]; then SNAPSHOT_ARGS+=(--enabled); fi
         python scripts/build_snapshot.py prepare \
           --base "${{ steps.loc.outputs.base_commit }}" \
-          --major "${{ steps.loc.outputs.llvm_major }}" --host "$HOST" --targets "$LLVM_TARGETS" "${SNAPSHOT_ARGS[@]}"
+          --major "${{ steps.loc.outputs.llvm_major }}" --host "$HOST" --targets "$LLVM_TARGETS" \
+          --cache-salt "${{ github.sha }}" "${SNAPSHOT_ARGS[@]}"
 
     - name: 恢复 LLVM 构建快照
-      if: ${{ inputs.mode == 'build' && inputs.use_snapshot }}
+      if: ${{ inputs.mode == 'build' && steps.build_strategy.outputs.incremental == 'true' }}
       id: restore_snapshot
       continue-on-error: true
       uses: actions/cache/restore@v5
       with:
         key: ${{ steps.snapshot_key.outputs.key }}
+        restore-keys: ${{ steps.snapshot_key.outputs.restore_prefix }}
         path: |
           llvm-project
           build
           .llvm-build-snapshot.json
 
     - name: 校验快照，不兼容或不完整时清理并冷构建
-      if: ${{ inputs.mode == 'build' && inputs.use_snapshot }}
+      if: ${{ inputs.mode == 'build' && steps.build_strategy.outputs.incremental == 'true' }}
       id: snapshot
-      run: python scripts/build_snapshot.py validate --cache-hit "${{ steps.restore_snapshot.outputs.cache-hit }}"
+      run: >-
+        python scripts/build_snapshot.py validate
+        --cache-hit "${{ steps.restore_snapshot.outputs.cache-hit }}"
+        --cache-matched-key "${{ steps.restore_snapshot.outputs.cache-matched-key }}"
+        --head "${{ github.sha }}"
 
     - name: 浅克隆 llvm-project @ base commit
       if: ${{ inputs.mode == 'build' && steps.snapshot.outputs.hit != 'true' }}
@@ -499,10 +552,11 @@ jobs:
     # Immutable snapshots are written only after all existing tests and artifact upload succeed.
     - name: 生成完整快照清单
       if: >-
-        ${{ inputs.mode == 'build' && inputs.use_snapshot && env.SNAPSHOT_PROBE == 'none' &&
+        ${{ inputs.mode == 'build' && env.SNAPSHOT_PROBE == 'none' &&
             steps.restore_snapshot.outputs.cache-hit != 'true' &&
             github.event_name != 'pull_request' && github.event_name != 'pull_request_target' &&
-            (github.ref == 'refs/heads/dev' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
+            (github.ref == 'refs/heads/dev' ||
+             github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
       id: seal_snapshot
       run: python scripts/build_snapshot.py seal
 
