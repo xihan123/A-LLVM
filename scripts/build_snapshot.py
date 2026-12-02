@@ -127,6 +127,7 @@ def prepare(args):
                        "version": sys.version, "sha256": digest(sys.executable)}
     environment = {name: os.environ.get(name, "") for name in COMPILE_ENVIRONMENT}
     if windows:
+        environment.update({name: os.environ.get(name, "") for name in ("CL", "_CL_", "LINK", "_LINK_")})
         for name in ("VCToolsInstallDir", "VCToolsVersion", "WindowsSdkDir", "WindowsSDKVersion",
                      "UniversalCRTSdkDir", "UCRTVersion", "INCLUDE", "LIB", "LIBPATH",
                      "VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH"):
@@ -155,9 +156,22 @@ def prepare(args):
         overlay_hash.update(path.relative_to(overlay).as_posix().encode() + b"\0")
         overlay_hash.update(bytes.fromhex(digest(path)))
     write_json(STATE_DIR / "expected.json", identity)
+    strategy_path = STATE_DIR / "strategy.json"
+    decision = None
+    try:
+        if strategy_path.exists():
+            decision = read_json(strategy_path)
+            if not isinstance(decision, dict) or not isinstance(decision.get("reason"), str):
+                raise ValueError("invalid build strategy metadata")
+    except (OSError, ValueError) as error:
+        print(f"[snapshot] ignoring build strategy metadata: {error}", file=sys.stderr)
+        decision = None
+    reason = "not restored" if args.enabled else "disabled"
+    if decision and not args.enabled:
+        reason = decision["reason"]
     state = {"requested": args.enabled, "hit": False, "key": cache_key(identity, cache_salt),
              "restore_prefix": cache_restore_prefix(identity, cache_salt),
-             "reason": "not restored" if args.enabled else "disabled",
+             "reason": reason, "build_strategy": decision,
              "source_commit": os.environ.get("GITHUB_SHA", capture("git", "rev-parse", "HEAD")),
              "overlay_sha256": overlay_hash.hexdigest(), "snapshot_origin": None,
              "probe": os.environ.get("SNAPSHOT_PROBE", "none"),
@@ -272,8 +286,11 @@ def validate(args):
         manifest = read_json(root / MANIFEST)
         if not isinstance(manifest, dict) or manifest.get("identity") != expected:
             raise ValueError("snapshot compatibility manifest differs")
+        origin = manifest.get("origin", {})
+        if not isinstance(origin, dict):
+            raise ValueError("snapshot origin must be an object")
         current_commit = getattr(args, "head", "")
-        source_commit = manifest.get("origin", {}).get("repository_commit", "")
+        source_commit = origin.get("repository_commit", "")
         if current_commit:
             if not source_commit:
                 raise ValueError("snapshot origin commit is missing")
@@ -426,9 +443,16 @@ def _logical_pass_file(path):
 
 
 def _is_ignored_change(path):
+    if path.lower().endswith(".md") or path == "config/patchset.env":
+        return True
+    # Directory names inside build inputs do not make them tests or documentation.
+    if path.startswith(("obfuscation/", "llvm-project/llvm/lib/Transforms/Obfuscation/",
+                        "llvm-project/llvm/include/llvm/Transforms/Obfuscation/",
+                        "scripts/", ".github/workflows/",
+                        "include/", "runtime/", "config/")):
+        return False
     parts = path.split("/")
-    return ("tests" in parts or "test" in parts or "docs" in parts or
-            path.lower().endswith(".md") or path == "config/patchset.env")
+    return "tests" in parts or "test" in parts or "docs" in parts
 
 
 def classify_strategy(base, head, request="auto", repo=None):
@@ -513,7 +537,12 @@ def classify_strategy(base, head, request="auto", repo=None):
 
 
 def strategy(args):
-    result = classify_strategy(args.base, args.head, args.request)
+    result = classify_strategy(args.base or args.head, args.head, args.request)
+    if args.request == "auto" and not args.base and result["incremental"]:
+        result["reason"] = "no reliable event baseline; validate compatible snapshot source"
+    write_json(STATE_DIR / "strategy.json", {
+        "request": args.request, "base_commit": args.base, "head_commit": args.head, **result,
+    })
     output("incremental", str(result["incremental"]).lower())
     output("reason", result["reason"])
     output("changed_files", result["changed_files"])

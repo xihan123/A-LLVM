@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
@@ -159,6 +160,64 @@ class SnapshotTest(unittest.TestCase):
         self.assertFalse(result["hit"])
         self.assertIn("snapshot source requires a cold build", result["reason"])
 
+    def test_restore_from_unknown_source_falls_back(self):
+        snapshot.seal()
+        result = self.validate(head="e" * 40)
+        self.assertFalse(result["hit"])
+        self.assertIn("unknown base commit", result["reason"])
+        for name in snapshot.TREES:
+            self.assertFalse((self.root / name).exists())
+
+    def test_no_event_baseline_validates_actual_snapshot_source(self):
+        def git(*args):
+            return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
+
+        with mock.patch.dict(os.environ, {"GIT_CONFIG_COUNT": "0"}):
+            git("init", "-q")
+            git("config", "user.name", "Snapshot tests")
+            git("config", "user.email", "snapshot-tests@example.invalid")
+            git("config", "commit.gpgsign", "false")
+            self.write("scripts/config.txt", b"historical configuration\n")
+            existing = "obfuscation/llvm-21/include/Existing.inc"
+            added = "obfuscation/llvm-21/include/New.h"
+            self.write(existing, b"// existing header\n")
+            git("add", "scripts/config.txt", existing)
+            git("commit", "-qm", "configuration")
+            source = git("rev-parse", "HEAD")
+            state = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+            state["source_commit"] = source
+            snapshot.write_json(snapshot.STATE_DIR / "state.json", state)
+            snapshot.seal()
+            with contextlib.redirect_stdout(io.StringIO()):
+                snapshot.strategy(argparse.Namespace(base="", head=source, request="auto"))
+            self.assertTrue(snapshot.read_json(snapshot.STATE_DIR / "strategy.json")["incremental"])
+            self.assertTrue(self.validate(head=source)["hit"])
+            for deleted in (False, True):
+                with self.subTest(deleted=deleted):
+                    if deleted:
+                        (self.root / added).unlink()
+                        (self.root / existing).unlink()
+                    else:
+                        self.write(added, b"// new header\n")
+                    git("add", "-A", "--", "obfuscation")
+                    git("commit", "-qm", "change headers")
+                    self.reset_state()
+                    with mock.patch.object(snapshot, "discard") as discard:
+                        result = self.validate(head=git("rev-parse", "HEAD"))
+                    self.assertFalse(result["hit"])
+                    self.assertIn("snapshot source requires a cold build: Pass header changed", result["reason"])
+                    discard.assert_called_once_with(self.root)
+            self.write(existing, b"// existing header\n")
+            self.write("scripts/config.txt", b"new configuration\n")
+            git("add", "scripts/config.txt", existing)
+            git("commit", "-qm", "change configuration")
+            self.reset_state()
+            result = self.validate(head=git("rev-parse", "HEAD"))
+            self.assertFalse(result["hit"])
+            self.assertIn("snapshot source requires a cold build", result["reason"])
+            for name in snapshot.TREES:
+                self.assertFalse((self.root / name).exists())
+
     def test_restore_without_source_commit_falls_back(self):
         snapshot.seal()
         manifest = snapshot.read_json(snapshot.MANIFEST)
@@ -167,6 +226,25 @@ class SnapshotTest(unittest.TestCase):
         result = self.validate(head="e" * 40)
         self.assertFalse(result["hit"])
         self.assertIn("origin commit is missing", result["reason"])
+
+    def test_non_object_origin_falls_back(self):
+        snapshot.seal()
+        manifest = snapshot.read_json(snapshot.MANIFEST)
+        for origin in (None, "", "corrupt", [], ["corrupt"], 0, 42, 1.5, False, True):
+            with self.subTest(origin=origin):
+                self.reset_state()
+                for name in snapshot.TREES:
+                    (self.root / name).mkdir(exist_ok=True)
+                manifest["origin"] = origin
+                snapshot.write_json(snapshot.MANIFEST, manifest)
+                result = self.validate(head="e" * 40)
+                self.assertFalse(result["hit"])
+                self.assertIn("snapshot origin must be an object", result["reason"])
+                self.assertIsNone(result["snapshot_origin"])
+                for name in snapshot.TREES:
+                    self.assertFalse((self.root / name).exists())
+                self.assertFalse((self.root / snapshot.MANIFEST).exists())
+                self.assertTrue((snapshot.STATE_DIR / "expected.json").exists())
 
     def test_corrupt_inventory_falls_back(self):
         snapshot.seal()
@@ -261,6 +339,32 @@ class SnapshotTest(unittest.TestCase):
                 salted = snapshot.read_json(snapshot.STATE_DIR / "state.json")
             self.assertNotEqual(before_new_salt["key"], salted["key"])
             self.assertEqual(salted["restore_prefix"], before_new_salt["restore_prefix"])
+            args.enabled = False
+            snapshot.strategy(argparse.Namespace(base="bad", head="bad", request="full"))
+            snapshot.prepare(args)
+            snapshot.report(argparse.Namespace(save_outcome="skipped"))
+            reported = snapshot.read_json(snapshot.STATE_DIR / "report.json")["snapshot"]
+            self.assertEqual(reported["reason"], "full build explicitly requested")
+            self.assertFalse(reported["build_strategy"]["incremental"])
+            self.assertEqual(reported["build_strategy"]["changed_files"], 0)
+            self.assertEqual(reported["build_strategy"]["changed_lines"], 0)
+            for payload in (b"not json", b"\xff", b"null", b"[]", b'"corrupt"', b"42",
+                            b"{}", b'{"reason": null}', b'{"reason": []}'):
+                for enabled in (False, True):
+                    with self.subTest(strategy=payload, enabled=enabled):
+                        self.write(".snapshot/strategy.json", payload)
+                        args.enabled = enabled
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            snapshot.prepare(args)
+                        fallback = snapshot.read_json(snapshot.STATE_DIR / "state.json")
+                        self.assertIsNone(fallback["build_strategy"])
+                        self.assertEqual(fallback["requested"], enabled)
+                        self.assertEqual(fallback["reason"], "not restored" if enabled else "disabled")
+                        self.assertFalse(fallback["hit"])
+            with mock.patch.object(snapshot, "read_json", side_effect=PermissionError("unreadable strategy")), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                snapshot.prepare(args)
+            self.assertIsNone(snapshot.read_json(snapshot.STATE_DIR / "state.json")["build_strategy"])
 
     def test_failed_build_is_recorded_and_propagated(self):
         result = snapshot.run_timed("compile", [sys.executable, "-c", "raise SystemExit(13)"])
@@ -334,6 +438,7 @@ class SnapshotTest(unittest.TestCase):
             "UniversalCRTSdkDir", "UCRTVersion", "INCLUDE", "LIB", "LIBPATH",
             "VSCMD_ARG_HOST_ARCH", "VSCMD_ARG_TGT_ARCH")}
         environment.update(ImageOS="win25", ImageVersion="20261015.1", SNAPSHOT_TAR="")
+        environment.update({name: "" for name in ("CL", "_CL_", "LINK", "_LINK_")})
         args = argparse.Namespace(base="a" * 40, major=21, targets="AArch64;ARM;X86", enabled=True,
                                   host="windows-x86_64")
         with mock.patch.object(snapshot.platform, "system", return_value="Windows"), \
@@ -346,7 +451,10 @@ class SnapshotTest(unittest.TestCase):
             first = snapshot.read_json(snapshot.STATE_DIR / "expected.json")
             self.assertIn("cl", first["tools"])
             self.assertNotIn("-DLLVM_USE_LINKER=lld", first["cmake_args"])
-            for variable in ("WindowsSDKVersion", "VCToolsVersion", "LIB", "INCLUDE", "CXXFLAGS"):
+            for variable in ("CL", "_CL_", "LINK", "_LINK_"):
+                self.assertEqual(first["environment"][variable], "")
+            for variable in ("WindowsSDKVersion", "VCToolsVersion", "LIB", "INCLUDE", "CXXFLAGS",
+                             "CL", "_CL_", "LINK", "_LINK_"):
                 with mock.patch.dict(os.environ, {variable: "changed"}):
                     snapshot.prepare(args)
                     self.assertNotEqual(snapshot.cache_key(first),
@@ -475,6 +583,24 @@ class StrategyTest(unittest.TestCase):
         self.assertFalse(result["incremental"])
         self.assertIn("Pass header changed", result["reason"])
 
+    def test_nested_test_and_docs_directories_do_not_hide_build_inputs(self):
+        paths = (
+            "obfuscation/llvm-21/include/test/Detail.h",
+            "obfuscation/llvm-20/include/docs/Detail.h",
+            "llvm-project/llvm/include/llvm/Transforms/Obfuscation/tests/Detail.h",
+            "obfuscation/llvm-21/test/registration.patch",
+            "obfuscation/llvm-21/Transforms/Obfuscation/docs/CMakeLists.txt",
+            "runtime/test/helper.cpp",
+        )
+        for name in paths:
+            with self.subTest(path=name):
+                head = self.change({name: "// changed\n"})
+                result = self.classify(head)
+                self.assertFalse(result["incremental"])
+                if name.endswith("Detail.h"):
+                    self.assertIn("Pass header changed", result["reason"])
+                self.base = head
+
     def test_new_and_deleted_pass_headers_require_cold_build(self):
         path = self.root / "obfuscation/llvm-21/Transforms/Obfuscation/Pass.inc"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -486,6 +612,24 @@ class StrategyTest(unittest.TestCase):
         self.assertFalse(result["incremental"])
         self.assertIn("Pass header changed", result["reason"])
 
+    def test_new_and_deleted_overlay_include_headers_require_cold_build(self):
+        for major in (20, 21):
+            for suffix in ("h", "inc"):
+                path = f"obfuscation/llvm-{major}/include/test/Detail.{suffix}"
+                with self.subTest(path=path, deleted=False):
+                    added = self.change({path: "// new header\n"})
+                    result = self.classify(added)
+                    self.assertFalse(result["incremental"])
+                    self.assertIn("Pass header changed", result["reason"])
+                self.base = added
+                with self.subTest(path=path, deleted=True):
+                    (self.root / path).unlink()
+                    deleted = self.commit("delete overlay include header")
+                    result = self.classify(deleted)
+                    self.assertFalse(result["incremental"])
+                    self.assertIn("Pass header changed", result["reason"])
+                self.base = deleted
+
     def test_patchset_release_label_does_not_force_cold_build(self):
         head = self.change({"config/patchset.env": "p99\n",
                             "obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp": "// small edit\n"})
@@ -494,7 +638,13 @@ class StrategyTest(unittest.TestCase):
         self.assertEqual(result["changed_files"], 1)
 
     def test_docs_and_tests_are_ignored(self):
-        head = self.change({"README.md": "updated docs\n", "tests/example/test_case.py": "updated test\n"})
+        head = self.change({"README.md": "updated docs\n", "tests/example/test_case.py": "updated test\n",
+                            "docs/design.txt": "updated docs\n", "test/fixture.cpp": "test\n",
+                            "sample/docs/guide.txt": "nested docs\n",
+                            "sample/tests/test_case.py": "nested test\n",
+                            "llvm-project/llvm/docs/guide.txt": "LLVM docs\n",
+                            "llvm-project/llvm/test/fixture.ll": "; LLVM test\n",
+                            "obfuscation/llvm-21/docs/README.md": "overlay docs\n"})
         result = self.classify(head)
         self.assertTrue(result["incremental"])
         self.assertEqual(result["changed_files"], 0)
@@ -515,6 +665,61 @@ class StrategyTest(unittest.TestCase):
         result = self.classify(self.base, base="f" * 40)
         self.assertFalse(result["incremental"])
         self.assertIn("unknown base commit", result["reason"])
+
+    def test_no_event_baseline_uses_current_configuration_instead_of_historical_diff(self):
+        head = self.change({"scripts/build_clang_local.sh": "historical configuration\n"})
+        self.assertFalse(self.classify(head)["incremental"])
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            snapshot.strategy(argparse.Namespace(base="", head=head, request="auto"))
+        result = snapshot.read_json(snapshot.STATE_DIR / "strategy.json")
+        self.assertTrue(result["incremental"])
+        self.assertIn("no reliable event baseline", result["reason"])
+        self.assertFalse(snapshot.classify_strategy(self.base, head, repo=self.root)["incremental"])
+        self.assertTrue(snapshot.classify_strategy(head, head, repo=self.root)["incremental"])
+
+    def test_no_event_baseline_with_unknown_head_still_requires_cold_build(self):
+        with mock.patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            snapshot.strategy(argparse.Namespace(base="", head="f" * 40, request="auto"))
+        self.assertFalse(snapshot.read_json(snapshot.STATE_DIR / "strategy.json")["incremental"])
+
+    def test_workflow_strategy_uses_event_baselines_and_emits_outputs_once(self):
+        bash = (str(Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe")
+                if os.name == "nt" else shutil.which("bash"))
+        workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        step = workflow.split("      id: build_strategy\n", 1)[1].split("\n    - name:", 1)[0]
+        command = textwrap.dedent(step.split("      run: |\n", 1)[1])
+        (self.root / "scripts").mkdir()
+        shutil.copyfile(ROOT / "scripts/build_snapshot.py", self.root / "scripts/build_snapshot.py")
+        baseline = self.change({"config/toolchain.txt": "original\n"})
+        small = self.change({"obfuscation/llvm-21/Transforms/Obfuscation/Pass.cpp": "// small\n"})
+        large = self.change({"config/toolchain.txt": "new configuration\n"})
+        cases = (
+            ("workflow_dispatch", "", "", large, "auto", True),
+            ("push", baseline, "", small, "auto", True),
+            ("push", small, "", large, "auto", False),
+            ("pull_request", "", baseline, small, "auto", True),
+            ("pull_request", "", small, large, "auto", False),
+            ("push", "0" * 40, "", large, "auto", True),
+            ("push", "f" * 40, "", large, "auto", False),
+            ("workflow_dispatch", "", "", large, "full", False),
+        )
+        for event, before, pr_base, head, request, incremental in cases:
+            with self.subTest(event=event, before=before, pr_base=pr_base, request=request):
+                output_file = self.root / "github-output.txt"
+                output_file.write_text("")
+                environment = dict(os.environ, BUILD_STRATEGY=request, FORCE_SNAPSHOT="false",
+                                   SNAPSHOT_PROBE="none", EVENT_NAME=event, EVENT_BEFORE=before,
+                                   PR_BASE_SHA=pr_base, CURRENT_SHA=head, CURRENT_REF="refs/heads/dev",
+                                   GITHUB_OUTPUT=str(output_file))
+                result = subprocess.run([bash, "-euo", "pipefail", "-c", command],
+                                        env=environment, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                lines = output_file.read_text().splitlines()
+                self.assertEqual(len(lines), 4)
+                self.assertEqual(dict(line.split("=", 1) for line in lines)["incremental"],
+                                 str(incremental).lower())
 
     def test_explicit_full_and_incremental_requests_override_auto_rules(self):
         head = self.change({"scripts/build_clang_local.sh": "large config change\n"})
@@ -537,9 +742,12 @@ class StrategyTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             snapshot.strategy(argparse.Namespace(base="bad", head="bad", request="full"))
         values = dict(line.split("=", 1) for line in output_file.read_text().splitlines())
+        self.assertEqual(len(output_file.read_text().splitlines()), 4)
         self.assertEqual(values["incremental"], "false")
         self.assertEqual(values["reason"], "full build explicitly requested")
         self.assertEqual(values["changed_files"], "0")
+        recorded = snapshot.read_json(snapshot.STATE_DIR / "strategy.json")
+        self.assertEqual(recorded["reason"], values["reason"])
 
 
 if __name__ == "__main__":

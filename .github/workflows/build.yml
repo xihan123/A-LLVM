@@ -79,11 +79,9 @@ jobs:
         BUILD_STRATEGY: ${{ inputs.build_strategy || 'auto' }}
         FORCE_SNAPSHOT: ${{ inputs.use_snapshot && 'true' || 'false' }}
         SNAPSHOT_PROBE: ${{ inputs.snapshot_probe || 'none' }}
-        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         EVENT_NAME: ${{ github.event_name }}
         EVENT_BEFORE: ${{ github.event.before || '' }}
         PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
-        CURRENT_REF: ${{ github.ref }}
         CURRENT_SHA: ${{ github.sha }}
       run: |
         set -euo pipefail
@@ -99,14 +97,12 @@ jobs:
         BASE_SHA=""
         if [ -n "$PR_BASE_SHA" ]; then
           BASE_SHA="$PR_BASE_SHA"
-        elif [ "$EVENT_NAME" = push ] && [ "$CURRENT_REF" = "refs/heads/$DEFAULT_BRANCH" ] && \
+        elif [ "$EVENT_NAME" = push ] && \
              [ -n "$EVENT_BEFORE" ] && [[ ! "$EVENT_BEFORE" =~ ^0+$ ]]; then
           BASE_SHA="$EVENT_BEFORE"
-        else
-          BASE_SHA="$(git merge-base "$CURRENT_SHA" "origin/$DEFAULT_BRANCH" 2>/dev/null || true)"
         fi
         python scripts/build_snapshot.py strategy --request "$REQUESTED" \
-          --base "$BASE_SHA" --head "$CURRENT_SHA" | tee -a "$GITHUB_OUTPUT"
+          --base "$BASE_SHA" --head "$CURRENT_SHA"
 
     - name: 自动获取所选通道的最新 NDK
       if: ${{ inputs.ndk_tag == '' && inputs.internal == '' }}
@@ -558,6 +554,7 @@ jobs:
             (github.ref == 'refs/heads/dev' ||
              github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
       id: seal_snapshot
+      continue-on-error: true
       run: python scripts/build_snapshot.py seal
 
     - name: 保存已通过回归的 LLVM 构建快照

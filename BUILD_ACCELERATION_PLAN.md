@@ -1,6 +1,6 @@
 # LLVM 构建加速计划
 
-日期：2026-10-16。状态：双 Host 快照与流水线加速已实现，四组真实 CI 验收进行中。全部达标前快照默认关闭。
+日期：2026-10-16（状态更新：2026-12-02）。双 Host 快照与流水线加速已实现；Linux/Windows × LLVM 20/21 四组真实 CI 性能验收未完成，不能宣称达到 600 秒目标。按 2026-12-02 用户要求，当前采用 `build_strategy=auto`：小改动增量构建、大改动冷构建。验收前关闭快照的建议属于历史决策，已由当前策略 supersede；下文保留原验收标准与历史记录。
 
 ## 10 分钟实施与验收
 
@@ -18,7 +18,7 @@
 
 本地验证：Windows 快照 22 项、overlay 25 项、discovery 10 项、locate-llvm 1 项及 build-system-smoke runner 通过；GNU tar 在 Windows 实际归档往返保留纳秒级时间戳、只读 Git 对象和可执行文件属性；actionlint 通过。
 
-完成条件：每组冷构建保存、无修改恢复及 strings/vmp/multi 三次热构建均运行完整回归；无修改恢复 C++ 编译数为零，样本仅重编真实依赖；三个修改样本各自 job 耗时均小于 600 秒。计时取 Actions API 的 started_at/completed_at，并报告未命中比例。当前还不能宣布 CI 达标或默认启用。
+完成条件：每组冷构建保存、无修改恢复及 strings/vmp/multi 三次热构建均运行完整回归；无修改恢复 C++ 编译数为零，样本仅重编真实依赖；三个修改样本各自 job 耗时均小于 600 秒。计时取 Actions API 的 started_at/completed_at，并报告未命中比例。上述真实四组验收尚未完成，因此不能宣布 CI 性能达标。
 
 下文保留前两阶段的设计和历史验证记录。
 
