@@ -6,6 +6,8 @@ def apkIntegrityRecheckEnabled = providers.gradleProperty('coreHardening.apkInte
         .map { it.toBoolean() }.getOrElse(false)
 def apkSignatureVerificationEnabled = providers.gradleProperty('dex2c.verifyApkSignature')
         .map { it.toBoolean() }.getOrElse(false)
+def watchdogEnabled = providers.gradleProperty('coreHardening.watchdog')
+        .map { it.toBoolean() }.getOrElse(false)
 
 if (apkIntegrityRecheckEnabled && !apkSignatureVerificationEnabled) {
     throw new GradleException('coreHardening.apkIntegrityRecheck requires -Pdex2c.verifyApkSignature=true')
@@ -15,6 +17,9 @@ android {
     namespace='io.github.xihan123.corehardening.sample.module'
     compileSdk=37
     ndkVersion='30.0.16248370'
+    if (providers.gradleProperty('coreHardening.ndkPath').isPresent()) {
+        ndkPath=providers.gradleProperty('coreHardening.ndkPath').get()
+    }
     buildFeatures { buildConfig=true }
     defaultConfig {
         applicationId='io.github.xihan123.corehardening.sample.module'
@@ -29,6 +34,7 @@ android {
             cmake {
                 arguments "-DANDROID_STL=c++_static"
                 arguments "-DCORE_CSE_SCOPED=${cseScopedEnabled ? 'ON' : 'OFF'}"
+                arguments "-DCORE_FUSION_WATCHDOG=${watchdogEnabled ? 'ON' : 'OFF'}"
                 if (providers.gradleProperty('dex2c.clang').isPresent()) {
                     arguments "-DCORE_FUSION_CLANG=${providers.gradleProperty('dex2c.clang').get()}"
                 }

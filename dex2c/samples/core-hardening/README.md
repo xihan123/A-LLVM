@@ -47,6 +47,9 @@ The APKs are written to:
 - `dex2c/samples/core-hardening/host/build/outputs/apk/debug/host-debug.apk`
 - `dex2c/samples/core-hardening/module/build/outputs/apk/release/module-release.apk`
 
+For the optional watchdog sample, add `-PcoreHardening.watchdog=true` to the Gradle command.
+It enables the watchdog only while compiling `arithmetic.raw.ll`; the default is off.
+
 ## Install and enable
 
 Install both packages on an ARM64 device running a compatible LSPosed environment:

@@ -8,6 +8,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Obfuscation/ObfuscationPassManager.h"
+#include "llvm/Transforms/Obfuscation/Watchdog.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
@@ -365,8 +366,12 @@ bool llvm::isIRObfuscationEnabled() {
          EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
          EnableVMProtect || EnableIdaDetect || EnableTimeDetect ||
          EnableRootDetect || EnableVmProtectDetect || EnableBanDump ||
-         EnableHideMaps || EnableFakeMaps || EnableSelfCheck ||
+         EnableHideMaps || EnableFakeMaps || isWatchdogEnabled() || EnableSelfCheck ||
          EnableSelfCheckEntry || EnableCertBind;
+}
+
+static bool isWatchdogRuntimeFunction(const Function &F) {
+  return F.hasFnAttribute("ndkp.watchdog-runtime");
 }
 
 // 在所有 pass 之后改名；FLA、间接调用和 VMP 在执行期间依赖 .AProtect 段前缀。
@@ -392,7 +397,8 @@ static void scrubPostLinkFingerprints(Module &M) {
         // 段名是易碎信号：改名同时把"这是受保护产物"钉成函数属性，供改名之后的判断
         // 按属性兜底（与 LLVM 21 侧 isProtectedCodeArtifact 对齐）。
         if (auto *Fn = dyn_cast<Function>(&GO))
-          Fn->addFnAttr("ndkp.protected-code");
+          if (!isWatchdogRuntimeFunction(*Fn))
+            Fn->addFnAttr("ndkp.protected-code");
         GO.setSection(E.To);
         return;
       }
@@ -490,7 +496,7 @@ struct ObfuscationPassManager : public ModulePass {
                   (HasDetectEntry && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
                                       EnableVmProtectDetect || EnableBanDump || EnableHideMaps ||
                                       EnableFakeMaps)) ||
-                  EnableSelfCheck || EnableSelfCheckEntry ||
+                  isWatchdogEnabled() || EnableSelfCheck || EnableSelfCheckEntry ||
                   EnableCertBind;
     if (hasObf)
       EnableIRObfuscation = true;
@@ -600,6 +606,8 @@ struct ObfuscationPassManager : public ModulePass {
       add(llvm::createHideMapsPass());
     if (HasDetectEntry && EnableFakeMaps)
       add(llvm::createFakeMapsPass());
+    if (isWatchdogEnabled())
+      add(llvm::createWatchdogPass());
 
     // 自校验最后：读取 VMP 产出的 gv_code_seg_<fn> 最终字节，注入加载期完整性校验。
     // 必须在 VMP 之后（此处检测块 = run(M) 末尾即满足）；仍早于 run(M) 之后的段改名。

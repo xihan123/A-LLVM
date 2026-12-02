@@ -29,6 +29,13 @@ set(CORE_FUSION_RAW_IR "${CMAKE_CURRENT_BINARY_DIR}/arithmetic.raw.ll")
 set(CORE_FUSION_POST_IR "${CMAKE_CURRENT_BINARY_DIR}/arithmetic.ll")
 set(CORE_FUSION_OBJECT "${CMAKE_CURRENT_BINARY_DIR}/arithmetic.o")
 
+option(CORE_FUSION_WATCHDOG "Enable watchdog for the arithmetic IR compilation" OFF)
+set(CORE_FUSION_WATCHDOG_FLAGS)
+if(CORE_FUSION_WATCHDOG)
+    list(APPEND CORE_FUSION_WATCHDOG_FLAGS
+        -mllvm -irobf-watchdog -mllvm -irobf-detect-entry=ctor)
+endif()
+
 add_custom_command(
     OUTPUT "${CORE_FUSION_RAW_IR}" "${CORE_FUSION_POST_IR}" "${CORE_FUSION_OBJECT}"
     COMMAND "${CORE_FUSION_CLANG}"
@@ -40,6 +47,7 @@ add_custom_command(
         -O1 -fPIC -fvisibility=hidden -frtti -fno-exceptions
         -mllvm -irobf-vmp
         -mllvm -irobf-vmp-strict
+        ${CORE_FUSION_WATCHDOG_FLAGS}
         -fno-discard-value-names
         -S -emit-llvm "${CORE_FUSION_SOURCE}" -o "${CORE_FUSION_RAW_IR}"
     COMMAND "${CORE_FUSION_CLANG}"

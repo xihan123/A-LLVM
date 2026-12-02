@@ -9,6 +9,7 @@
 
 #include "llvm/Transforms/Obfuscation/ObfuscationPassManager.h"
 #include "llvm/Transforms/Obfuscation/SegmentedData.h"
+#include "llvm/Transforms/Obfuscation/Watchdog.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Instructions.h"
@@ -379,7 +380,7 @@ bool llvm::isIRObfuscationEnabled() {
          EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
          EnableVMProtect || StrictVMProtect || PostVMProtect || EnableIdaDetect || EnableTimeDetect ||
          EnableRootDetect || EnableVmProtectDetect || EnableBanDump ||
-         EnableHideMaps || EnableFakeMaps || EnableSelfCheck ||
+         EnableHideMaps || EnableFakeMaps || isWatchdogEnabled() || EnableSelfCheck ||
          EnableSelfCheckEntry || EnableCertBind;
 }
 
@@ -392,7 +393,13 @@ bool llvm::isIRObfuscationEnabled() {
 // 某个 pass 之前（或新增一个在 scrub 之后运行的 pass），这些排除逻辑就会静默失效：
 // VMP 巨函数被 FLA 扁平化会挂死，解释器被间接化会破坏字节码派发。
 // 因此这里把判据收敛成"属性 or 段名任一命中"，并要求改名侧同步把段信号钉成属性。
+static bool isWatchdogRuntimeFunction(const Function &F) {
+  return F.hasFnAttribute("ndkp.watchdog-runtime");
+}
+
 static bool isProtectedCodeArtifact(const Function &F) {
+  if (isWatchdogRuntimeFunction(F))
+    return false;
   if (F.hasFnAttribute("aproc-vmp-artifact") ||
       F.hasFnAttribute("ndkp.protected-code") ||
       F.getMetadata("ndkp.vmp.protected"))
@@ -426,7 +433,8 @@ static void scrubPostLinkFingerprints(Module &M) {
         // 段名是易碎信号：改名后 starts_with(".AProtect") 再也命中不了。改名同时把
         // "这是受保护产物"钉成函数属性，供改名之后的判断按属性兜底。
         if (auto *Fn = dyn_cast<Function>(&GO))
-          Fn->addFnAttr("ndkp.protected-code");
+          if (!isWatchdogRuntimeFunction(*Fn))
+            Fn->addFnAttr("ndkp.protected-code");
         GO.setSection(E.To);
         return;
       }
@@ -590,7 +598,7 @@ struct ObfuscationPassManager : public ModulePass {
                   (HasDetectEntry && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
                                       EnableVmProtectDetect || EnableBanDump || EnableHideMaps ||
                                       EnableFakeMaps)) ||
-                  EnableSelfCheck || EnableSelfCheckEntry ||
+                  isWatchdogEnabled() || EnableSelfCheck || EnableSelfCheckEntry ||
                   EnableCertBind;
     if (hasObf)
       EnableIRObfuscation = true;
@@ -717,6 +725,8 @@ struct ObfuscationPassManager : public ModulePass {
       add(llvm::createHideMapsPass());
     if (HasDetectEntry && EnableFakeMaps)
       add(llvm::createFakeMapsPass());
+    if (isWatchdogEnabled())
+      add(llvm::createWatchdogPass());
 
     // 自校验最后：读取 VMP 产出的 gv_code_seg_<fn> 最终字节，注入加载期完整性校验。
     // 必须在 VMP 之后（此处检测块 = run(M) 末尾即满足）；仍早于 run(M) 之后的段改名。

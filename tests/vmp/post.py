@@ -40,9 +40,11 @@ __attribute__((annotate("vmp"))) int protected(int x) {
 
         post = ["-Oz", "-mllvm", "-irobf-vmp-post"]
         compile(source, final, *post, error="requires VMP protection receipts")
-        compile(source, raw, "-O1", "-mllvm", "-irobf-vmp", "-mllvm", "-irobf-vmp-strict")
+        compile(source, raw, "-O1", "-mllvm", "-irobf-vmp", "-mllvm", "-irobf-vmp-strict",
+                "-mllvm", "-irobf-watchdog", "-mllvm", "-irobf-detect-entry=ctor")
         original = raw.read_text()
         assert "ndkp.vmp.protected" in original and "ndkp.vmp.post" not in original
+        assert '"ndkp.watchdog-runtime"' in original
         # Each private interpreter resolves TLS locations once, while reads and
         # writes remain live across recursive/native callbacks.
         for header, body in re.findall(r"^(define [^\n]+)\n([\s\S]*?)^}", original, re.M):
@@ -66,10 +68,23 @@ define hidden i64 @entry_key_probe(i64 %x) "aproc-vmp-artifact" {
         hardened = final.read_text()
         code = r'^@gv_code_seg_\w+ = .*? c"([^"\n]+)"'
         assert re.findall(code, original, re.M) == re.findall(code, hardened, re.M)
+        watchdog_groups = {
+            group for group, attrs in re.findall(r'^attributes #(\d+) = \{([^}]*)\}', hardened, re.M)
+            if '"ndkp.watchdog-runtime"' in attrs
+        }
+        assert watchdog_groups
+        functions = re.findall(r"^(define [^\n]+)\n([\s\S]*?)^}", hardened, re.M)
+        watchdog = next(((header, body) for header, body in functions
+                         if "@ndkp_watchdog_ctor(" in header), None)
+        assert watchdog and re.search(r"^\s*br i1 ", watchdog[1], re.M), watchdog
         counts = []
-        for header, body in re.findall(r"^(define [^\n]+)\n([\s\S]*?)^}", hardened, re.M):
-            target = '@protected(' in header or '@entry_key_probe(' in header or 'section ".s0"' in header
+        for header, body in functions:
             marker = re.search(r"!ndkp.vmp.post !(\d+)", header)
+            group = re.search(r'\s#(\d+)\s', header)
+            if group and group[1] in watchdog_groups:
+                assert not marker, header
+                continue
+            target = '@protected(' in header or '@entry_key_probe(' in header or 'section ".s0"' in header
             if not target:
                 assert not marker, header
                 continue

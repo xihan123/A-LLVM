@@ -23,6 +23,7 @@ add_llvm_pass_plugin(Obfuscation
   ConstantIntEncryption.cpp
   ConstantFPEncryption.cpp
   DetectUtils.cpp
+  Watchdog.cpp
   IdaDetect.cpp
   TimeDetect.cpp
   RootDetect.cpp

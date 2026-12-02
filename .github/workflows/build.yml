@@ -367,7 +367,7 @@ jobs:
       if: ${{ inputs.mode == 'build' }}
       run: python scripts/build_snapshot.py run --phase test-vmp-eligibility -- python tests/vmp/eligibility.py --ndk "$NDK_DIR" --work-dir work/vmp-eligibility
 
-    - name: LLVM 21 VMP strict 与数值转换
+    - name: LLVM 21 VMP strict、数值转换、fusion 与 post
       if: ${{ inputs.mode == 'build' && steps.loc.outputs.llvm_major == '21' }}
       run: |
         EXT=""; [ "$HOST" != windows-x86_64 ] || EXT=.exe
@@ -375,12 +375,79 @@ jobs:
         python tests/vmp/strict.py --clang "$CLANG" --ndk "$NDK_DIR"
         python tests/vmp/casts.py --clang "$CLANG" --ndk "$NDK_DIR"
         python tests/vmp/fusion.py --clang "$CLANG" --ndk "$NDK_DIR"
+        python tests/vmp/post.py --clang "$CLANG" --ndk "$NDK_DIR"
+
+    - name: Watchdog 编译专项（build 模式）
+      if: ${{ inputs.mode == 'build' }}
+      run: |
+        EXT=""; [ "$HOST" != windows-x86_64 ] || EXT=.exe
+        python tests/watchdog/check.py --clang "$PWD/build/bin/clang$EXT" \
+          --ndk "$NDK_DIR" --compile-only --out work/watchdog-compile \
+          --source-revision "$(git rev-parse HEAD)"
+
+    - uses: actions/upload-artifact@v7
+      if: ${{ inputs.mode == 'build' }}
+      with:
+        name: watchdog-compile-${{ inputs.host }}-llvm${{ steps.loc.outputs.llvm_major }}
+        path: work/watchdog-compile/
+        retention-days: 14
+        compression-level: 6
+        if-no-files-found: error
 
     - uses: actions/setup-java@v5
       if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
       with:
         distribution: temurin
         java-version: "21"
+
+    - uses: android-actions/setup-android@v3
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+
+    - name: 安装 Android sample SDK 组件并生成临时调试证书
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      run: |
+        yes | sdkmanager --licenses >/dev/null
+        sdkmanager "platforms;android-37" "build-tools;36.0.0" "cmake;4.1.2"
+        mkdir -p "$HOME/.android" work/core-hardening-watchdog
+        rm -f "$HOME/.android/debug.keystore"
+        keytool -genkeypair -keystore "$HOME/.android/debug.keystore" \
+          -storetype JKS -storepass android -keypass android -alias androiddebugkey \
+          -keyalg RSA -keysize 2048 -validity 10000 \
+          -dname "CN=Android Debug,O=Android,C=US"
+        keytool -exportcert -keystore "$HOME/.android/debug.keystore" \
+          -storepass android -alias androiddebugkey \
+          -file work/core-hardening-watchdog/debug-certificate.der
+
+    - name: LLVM 21 core-hardening watchdog APK sample
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      run: |
+        bash dex2c/gradlew -p dex2c/samples/core-hardening \
+          :host:assembleDebug :module:assembleRelease --console=plain \
+          "-Pdex2c.clang=$(cygpath -m "$PWD/build/bin/clang.exe")" \
+          "-PcoreHardening.ndkPath=$(cygpath -m "$NDK_DIR")" \
+          "-Pdex2c.certificate=$(cygpath -m "$PWD/work/core-hardening-watchdog/debug-certificate.der")" \
+          "-Pdex2c.pythonExecutable=$(cygpath -m "$(command -v python)")" \
+          -Pdex2c.verifyApkSignature=true \
+          -PcoreHardening.apkIntegrityRecheck=true \
+          -PcoreHardening.watchdog=true
+
+    - name: 记录并校验 core-hardening watchdog 产物
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      run: |
+        python scripts/record_core_hardening_watchdog.py \
+          --sample dex2c/samples/core-hardening \
+          --clang build/bin/clang.exe --ndk "$NDK_DIR" --llvm-major 21 \
+          --source-revision "$(git rev-parse HEAD)" \
+          --out work/core-hardening-watchdog/artifacts
+
+    - uses: actions/upload-artifact@v7
+      if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
+      with:
+        name: core-hardening-watchdog-${{ inputs.host }}
+        path: work/core-hardening-watchdog/artifacts/
+        retention-days: 14
+        compression-level: 0
+        if-no-files-found: error
 
     - name: dex2c 主机语义与 ARM64 VMP 产物
       if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
