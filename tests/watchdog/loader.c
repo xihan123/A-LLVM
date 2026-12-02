@@ -33,6 +33,8 @@
   return 1; \
 } } while (0)
 
+typedef int (*query)(void);
+
 static volatile sig_atomic_t usr1_count, trap_count, chld_count;
 static int fail_reaper_mask;
 static pid_t main_tid;
@@ -48,6 +50,17 @@ static int unload_fork_prepare_read_fd = -1;
 static int unload_fork_prepare_write_fd = -1;
 static int unload_fork_mapping_fd = -1;
 static query unload_fork_mapping;
+
+static void close_unload_fork_prepare_pipe(void) {
+  if (unload_fork_prepare_read_fd >= 0)
+    close(unload_fork_prepare_read_fd);
+  if (unload_fork_prepare_write_fd >= 0)
+    close(unload_fork_prepare_write_fd);
+  unload_fork_prepare_read_fd = -1;
+  unload_fork_prepare_write_fd = -1;
+  unload_fork_mapping_fd = -1;
+  unload_fork_mapping = NULL;
+}
 
 int pthread_join(pthread_t thread, void **result) {
   int joined = real_join(thread, result);
@@ -233,7 +246,6 @@ static void dump_fds(const char *phase) {
   closedir(dir);
 }
 
-typedef int (*query)(void);
 static query symbol(void *lib, const char *name) {
   return (query)dlsym(lib, name);
 }
@@ -330,12 +342,7 @@ static int run_unload_fork_window(void **library, const char *path, query *state
   *library = NULL;
   join_ready_fd = join_release_fd = -1;
   close(ready[0]); close(ready[1]); close(release[0]); close(release[1]);
-  close(unload_fork_prepare_read_fd);
-  close(unload_fork_prepare_write_fd);
-  unload_fork_prepare_read_fd = -1;
-  unload_fork_prepare_write_fd = -1;
-  unload_fork_mapping_fd = -1;
-  unload_fork_mapping = NULL;
+  close_unload_fork_prepare_pipe();
 
   *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   CHECK(*library);
@@ -844,11 +851,16 @@ static int scenario(const char *mode, const char *first, const char *second) {
         old_action.sa_flags == after_action.sa_flags);
   CHECK(chld_count == 0);
   CHECK(!dlclose(lib));
+  if (!strcmp(mode, "unload-fork-window"))
+    close_unload_fork_prepare_pipe();
   if (!both_waits) CHECK(no_children());
   int final_fds = fd_count();
+  int expected_fd_delta = !strcmp(mode, "unload-fork-window") ? -2 : 0;
   dump_fds("final");
-  fprintf(stderr, "FD_COUNTS baseline=%d final=%d errno=%d\n", baseline_fds, final_fds, errno);
-  CHECK(final_fds == baseline_fds);
+  fprintf(stderr, "FD_COUNTS baseline=%d final=%d expected_delta=%d errno=%d\n",
+          baseline_fds, final_fds, expected_fd_delta, errno);
+  CHECK(baseline_fds >= 0 && final_fds >= 0 &&
+        final_fds == baseline_fds + expected_fd_delta);
   if (!strcmp(mode, "reload")) {
     for (int i = 0; i < 20; ++i) {
       lib = dlopen(first, RTLD_NOW | RTLD_LOCAL);
@@ -859,8 +871,8 @@ static int scenario(const char *mode, const char *first, const char *second) {
     }
     CHECK(no_children() && fd_count() == baseline_fds);
   }
-  printf("PASS mode=%s signal_mask=unchanged sigchld=unchanged children=%s fds=baseline\n",
-         mode, both_waits ? "policy-denied" : "0");
+  printf("PASS mode=%s signal_mask=unchanged sigchld=unchanged children=%s fds=expected expected_delta=%d\n",
+         mode, both_waits ? "policy-denied" : "0", expected_fd_delta);
   fflush(stdout);
   return 0;
 }

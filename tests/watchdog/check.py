@@ -24,6 +24,47 @@ def require(condition, message):
         raise RuntimeError(message)
 
 
+def check_watchdog_ir(text, policy):
+    ctors = re.search(r'^@llvm\.global_ctors\s*=\s*appending global\s+'
+                      r'\[\d+ x [^\n]*?\]\s+(\[[^;\n]*?\])',
+                      text, re.M)
+    require(ctors and re.search(r'\{\s*i32 \d+,\s*ptr @ndkp_watchdog_ctor\s*,', ctors[1]),
+            policy + ' IR does not register the watchdog constructor')
+    marker = '__ndkp_watchdog_policy_' + policy
+    used = re.search(r'^@llvm\.used\s*=\s*appending global\s+'
+                     r'\[\d+ x ptr\]\s+(\[[^;\n]*?\])', text, re.M)
+    require(used and re.search(r'@' + marker + r'(?=[,\s\]])', used[1]),
+            policy + ' policy marker is not retained by @llvm.used')
+    require('1499557217' not in text,
+            policy + ' IR unexpectedly changes PR_SET_PTRACER')
+    calls = re.findall(r'\bcall\b[^\n]*@__ndkp_watchdog_(?:raw|retry)\('
+                       r'i64(?:\s+\w+)*\s+(\d+),\s*i64(?:\s+\w+)*\s+([^,\n]+),', text)
+    # AArch64 prctl=167: retain PR_SET_NAME (15), reject host policy changes.
+    require(any(nr == '167' for nr, _ in calls),
+            policy + ' IR does not invoke prctl')
+    require(all(nr != '167' or arg == '15' for nr, arg in calls),
+            policy + ' IR unexpectedly invokes prctl other than PR_SET_NAME')
+    # Both policies signal through pidfds; numeric-PID kill (129) is forbidden.
+    require(all(nr != '129' for nr, _ in calls),
+            policy + ' IR unexpectedly invokes numeric-PID kill')
+
+
+def check_fd_counts(mode, output):
+    counts = re.findall(r'^FD_COUNTS baseline=(\d+) final=(\d+) expected_delta=(-?\d+)\b',
+                        output, re.M)
+    early_exit = mode in ('parent-exit', 'kill-monitor', 'policy-conflict',
+                         'fork-control', 'fork-init-unload')
+    early_exit = early_exit and 'UNAVAILABLE mode=' + mode not in output
+    require(early_exit or len(counts) == 1,
+            mode + ' did not emit its FD count evidence')
+    expected_delta = -2 if mode == 'unload-fork-window' else 0
+    for baseline, final, delta in counts:
+        require(int(delta) == expected_delta and
+                int(final) == int(baseline) + expected_delta,
+                mode + ' FD counts do not match the expected delta')
+    return expected_delta if counts else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--clang', type=Path, required=True)
@@ -139,16 +180,7 @@ def main():
             ir = out / (name + '.ll')
             run(name + '-ir', common + flags + policy + ['-S', '-emit-llvm', here / 'fixture.c', '-o', ir])
             text = ir.read_text(encoding='utf-8')
-            require('ndkp_watchdog_ctor' in text,
-                    name + ' IR is missing the watchdog constructor')
-            marker = '__ndkp_watchdog_policy_' + name
-            require('@llvm.compiler.used' in text and marker in text,
-                    name + ' policy marker is not retained through optimization')
-            require('1499557217' not in text,
-                    name + ' IR unexpectedly changes PR_SET_PTRACER')
-            require(not re.search(
-                r'call[^\n]*@__ndkp_watchdog_(?:raw|retry)\(i64[^\n]*129,', text),
-                name + ' IR unexpectedly invokes prctl')
+            check_watchdog_ir(text, name)
             run(name + '-roundtrip', common + ['-c', '-x', 'ir', ir, '-o', out / (name + '.o')])
             for copy in ('a', 'b'):
                 run(name + '-' + copy + '-link', link + ['-shared', '-Wl,--no-undefined',
@@ -187,10 +219,13 @@ def main():
                              first, second], timeout=25)
                 require('RESULT mode=' + mode in result.stdout,
                         label + ' did not emit its result record')
+                fd_delta = check_fd_counts(mode, result.stdout + '\n' + result.stderr)
                 unavailable = 'CAPABILITY pidfd=0' in result.stdout
                 report['tests'][label] = {
                     'passed': True,
                     'coverage': 'safe-unavailable' if unavailable else 'runtime'}
+                if fd_delta is not None:
+                    report['tests'][label]['expectedFdDelta'] = fd_delta
                 print(label + ': ' + report['tests'][label]['coverage'], flush=True)
         report['status'] = 'passed'
     except Exception as error:
