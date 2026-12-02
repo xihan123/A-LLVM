@@ -233,6 +233,21 @@ class SyncOverlayTest(unittest.TestCase):
         self.assertEqual(outside.read_bytes(), b"keep")
         self.assertEqual((self.destination / "Pass.cpp").read_bytes(), b"original\x00\r\n")
 
+    def test_syncs_clang_driver_stamp_sources_without_touching_unmanaged_files(self):
+        source = self.overlay / "ClangDriver"
+        self.write(source / "FridaSnapshotStamp.cpp", b"stamp source\n")
+        self.write(source / "FridaSnapshotStamp.h", b"stamp header\n")
+        destination = self.llvm / "clang/lib/Driver"
+        self.write(destination / "local.cpp", b"keep")
+        self.run_sync()
+        self.assertEqual((destination / "FridaSnapshotStamp.cpp").read_bytes(),
+                         b"stamp source\n")
+        self.assertEqual((destination / "FridaSnapshotStamp.h").read_bytes(),
+                         b"stamp header\n")
+        self.assertEqual((destination / "local.cpp").read_bytes(), b"keep")
+        self.assertEqual(sync.read_manifest(destination),
+                         {"FridaSnapshotStamp.cpp", "FridaSnapshotStamp.h"})
+
 
 if __name__ == "__main__":
     unittest.main()

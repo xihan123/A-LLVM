@@ -15,6 +15,7 @@ MANIFEST = ".ndkp-overlay-files.json"
 DIRECTORIES = (
     ("Transforms/Obfuscation", "llvm/lib/Transforms/Obfuscation"),
     ("include", "llvm/include/llvm/Transforms/Obfuscation"),
+    ("ClangDriver", "clang/lib/Driver"),
 )
 
 

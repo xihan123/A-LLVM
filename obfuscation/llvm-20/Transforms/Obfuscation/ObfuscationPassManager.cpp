@@ -34,6 +34,8 @@ bool isIndBrScopeConfigured();
 bool isICallScopeConfigured();
 bool isIndBrScopeNone();
 bool isICallScopeNone();
+bool isFridaInotifyEnabled();
+ModulePass *createFridaInotifyPass();
 } // namespace llvm
 
 static cl::opt<bool>
@@ -367,7 +369,7 @@ bool llvm::isIRObfuscationEnabled() {
          EnableVMProtect || EnableIdaDetect || EnableTimeDetect ||
          EnableRootDetect || EnableVmProtectDetect || EnableBanDump ||
          EnableHideMaps || EnableFakeMaps || isWatchdogEnabled() || EnableSelfCheck ||
-         EnableSelfCheckEntry || EnableCertBind;
+          EnableSelfCheckEntry || EnableCertBind || isFridaInotifyEnabled();
 }
 
 static bool isWatchdogRuntimeFunction(const Function &F) {
@@ -492,6 +494,7 @@ struct ObfuscationPassManager : public ModulePass {
                   EnableIRFlattening || EnableIRStringEncryption ||
                   EnableStrPerKey || EnableStrBind || EnableStrHardened || EnableStrHardened ||
                   EnableIRConstantIntEncryption || EnableIRConstantFPEncryption ||
+                  isFridaInotifyEnabled() ||
                   EnableVMProtect ||
                   (HasDetectEntry && (EnableIdaDetect || EnableTimeDetect || EnableRootDetect ||
                                       EnableVmProtectDetect || EnableBanDump || EnableHideMaps ||
@@ -530,6 +533,11 @@ struct ObfuscationPassManager : public ModulePass {
     }
 
     const auto Options(getOptions());
+
+    // Emit detector helpers before CSE so their literals use the optional
+    // encryption pass without making CSE a prerequisite for this feature.
+    if (isFridaInotifyEnabled())
+      add(llvm::createFridaInotifyPass());
 
     // 显式指定非 none 的 scope 时告警并补开对应 pass。
     if (isIndBrScopeConfigured() && !isIndBrScopeNone() &&

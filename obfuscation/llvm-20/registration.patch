@@ -7,3 +7,73 @@ index 7046f2f4b..c7f7332dc 100644
  add_subdirectory(CFGuard)
  add_subdirectory(HipStdPar)
 +add_subdirectory(Obfuscation)
+diff --git a/clang/lib/Driver/CMakeLists.txt b/clang/lib/Driver/CMakeLists.txt
+--- a/clang/lib/Driver/CMakeLists.txt
++++ b/clang/lib/Driver/CMakeLists.txt
+@@ -22,6 +22,7 @@ add_clang_library(clangDriver
+   Distro.cpp
+   Driver.cpp
+   DriverOptions.cpp
++  FridaSnapshotStamp.cpp
+   Job.cpp
+   Multilib.cpp
+   MultilibBuilder.cpp
+diff --git a/clang/tools/driver/driver.cpp b/clang/tools/driver/driver.cpp
+--- a/clang/tools/driver/driver.cpp
++++ b/clang/tools/driver/driver.cpp
+@@ -62,4 +62,29 @@ using namespace clang;
+ using namespace clang::driver;
+ using namespace llvm::opt;
+ 
++namespace clang::driver {
++bool stampFridaSnapshot(llvm::StringRef Path, bool Required, std::string &Error);
++} // namespace clang::driver
++
++static bool hasMllvmOption(ArrayRef<const char *> Args, StringRef Option) {
++  for (size_t I = 1; I < Args.size(); ++I) {
++    if (!Args[I])
++      continue;
++    StringRef Arg(Args[I]);
++    if (Arg == "-mllvm" && I + 1 < Args.size() && Args[I + 1] &&
++        StringRef(Args[I + 1]) == Option)
++      return true;
++    if (Arg.starts_with("-mllvm=") && Arg.drop_front(7) == Option)
++      return true;
++  }
++  return false;
++}
++
++static bool hasDriverArgument(ArrayRef<const char *> Args, StringRef Option) {
++  for (const char *Arg : Args)
++    if (Arg && StringRef(Arg) == Option)
++      return true;
++  return false;
++}
++
+ std::string GetExecutablePath(const char *Argv0, bool CanonicalPrefixes) {
+@@ -453,6 +478,25 @@
+       if (IsCrash)
+         break;
+     }
+   }
++
++  if (Res == 0 && !hasDriverArgument(Args, "-###") &&
++      hasMllvmOption(Args, "-irobf-frida-detect")) {
++    const Command *LinkCommand = nullptr;
++    for (const Command &Job : C->getJobs())
++      if (Job.getSource().getKind() == Action::LinkJobClass)
++        LinkCommand = &Job;
++    if (LinkCommand && LinkCommand->getOutputFilenames().empty()) {
++      llvm::errs() << "error: Frida snapshot stamping cannot determine the final linker output\n";
++      Res = 1;
++    } else if (LinkCommand) {
++      const std::string &Output = LinkCommand->getOutputFilenames().back();
++      std::string Error;
++      if (!clang::driver::stampFridaSnapshot(Output, true, Error)) {
++        llvm::errs() << "error: Frida snapshot stamping failed: " << Error << '\n';
++        Res = 1;
++      }
++    }
++  }
+ 
+   // Print the bug report message that would be printed if we did actually
