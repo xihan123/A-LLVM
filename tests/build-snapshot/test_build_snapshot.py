@@ -685,8 +685,17 @@ class StrategyTest(unittest.TestCase):
         self.assertFalse(snapshot.read_json(snapshot.STATE_DIR / "strategy.json")["incremental"])
 
     def test_workflow_strategy_uses_event_baselines_and_emits_outputs_once(self):
-        bash = (str(Path(shutil.which("git")).resolve().parents[1] / "bin/bash.exe")
-                if os.name == "nt" else shutil.which("bash"))
+        bash = shutil.which("bash")
+        if os.name == "nt":
+            git = shutil.which("git")
+            candidates = []
+            if git:
+                git_root = Path(git).resolve().parent.parent
+                candidates.extend((git_root / "bin/bash.exe", git_root / "usr/bin/bash.exe"))
+            if bash:
+                candidates.append(Path(bash))
+            bash = next((str(path) for path in candidates if path.is_file()), None)
+        self.assertIsNotNone(bash, "a Bash interpreter is required for workflow strategy tests")
         workflow = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
         step = workflow.split("      id: build_strategy\n", 1)[1].split("\n    - name:", 1)[0]
         command = textwrap.dedent(step.split("      run: |\n", 1)[1])
