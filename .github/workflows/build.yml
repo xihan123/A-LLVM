@@ -269,7 +269,7 @@ jobs:
       if: ${{ inputs.mode == 'build' && steps.build_strategy.outputs.incremental == 'true' }}
       id: restore_snapshot
       continue-on-error: true
-      uses: actions/cache/restore@v5
+      uses: actions/cache/restore@v6
       with:
         key: ${{ steps.snapshot_key.outputs.key }}
         restore-keys: ${{ steps.snapshot_key.outputs.restore_prefix }}
