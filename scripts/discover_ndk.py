@@ -42,6 +42,10 @@ HOST_FILE = {
     "windows-x86_64": "windows.zip",
     "darwin-x86_64": "darwin.dmg",
 }
+HOST_SUFFIXES = {
+    "linux-x86_64": ("linux-x86_64.zip", "linux.zip"),
+    "windows-x86_64": ("windows.zip",),
+}
 NDK_VERSION_RE = re.compile(r'ndkVersion\s+"([^"]+)"')
 # r30 / r27d / r29 (base)  +  可选 -beta2 / -rc1 / -canary (suffix)
 TAG_RE = re.compile(r"^(r\d+[a-z]?)(?:-(.+))?$")
@@ -111,7 +115,23 @@ def classify_channel(tag):
     return "stable"
 
 
-def latest_release(channel, token=None):
+def download_url(release, host):
+    tag = release["tag_name"]
+    prefix = f"https://dl.google.com/android/repository/android-ndk-{tag}-"
+    links = re.findall(
+        r'https://dl\.google\.com/android/repository/android-ndk-[^"<>\s]+\.zip',
+        release.get("body") or "",
+    )
+    for suffix in HOST_SUFFIXES[host]:
+        url = prefix + suffix
+        if url in links:
+            return url
+    if links:
+        raise ValueError(f"{tag} 的 Release 未提供 {host} 官方下载链接")
+    return NDK_DL_TMPL.format(tag=tag, host_file=HOST_FILE[host])
+
+
+def latest_release(channel, token=None, host="linux-x86_64"):
     top_n = load_config().get("top_n", 15)
     status, releases = gh_get(f"{NDK_RELEASES_API}?per_page={top_n}", token=token)
     if status != 200 or releases is None:
@@ -128,6 +148,7 @@ def latest_release(channel, token=None):
                     r"-(beta|rc|canary)\d*$", "", match.group(1)
                 ),
                 "channel": channel,
+                "download_url": download_url(rel, host),
             }
     raise RuntimeError(f"最近 {top_n} 个 NDK release 中没有可用的 {channel} 版本")
 
@@ -183,7 +204,7 @@ def expected_release_assets(our_tag, hosts):
     return {f"android-ndk-{our_tag}-{host}.zip" for host in hosts} | {"SHA256SUMS"}
 
 
-def _collect_for_channels(releases, enabled, hosts, patchset, repo, token, force):
+def _collect_for_channels(releases, enabled, hosts, patchset, repo, token, force, max_ndk_major=0):
     """遍历 releases，对每个启用通道取最新一版（倒序首个命中即最新）。
 
     返回 (entries, release_entries)。去重/资产完整性语义见文件头。"""
@@ -195,6 +216,10 @@ def _collect_for_channels(releases, enabled, hosts, patchset, repo, token, force
         if rel.get("draft"):
             continue
         tag = rel.get("tag_name", "")
+        major = re.match(r"^r(\d+)", tag)
+        if max_ndk_major and (not major or int(major.group(1)) > max_ndk_major):
+            log(f"[skip] {tag}: NDK major 超出定时构建支持范围")
+            continue
         channel = classify_channel(tag)
         if not enabled.get(channel, False):
             log(f"[skip] {tag}: 通道 {channel} 未启用")
@@ -236,9 +261,7 @@ def _collect_for_channels(releases, enabled, hosts, patchset, repo, token, force
                     "our_tag": our_tag,
                     "prerelease": prerelease,
                     "host": host,
-                    "download_url": NDK_DL_TMPL.format(
-                        tag=tag, host_file=HOST_FILE[host]
-                    ),
+                    "download_url": download_url(rel, host),
                     "patchset": patchset,
                 }
             )
@@ -308,7 +331,8 @@ def discover(args):
         # 只锁定第一个产出条目的通道；config 的 enabled 在此模式下不再限制优先通道。
         for ch in priority:
             entries, release_entries = _collect_for_channels(
-                releases, {ch: True}, hosts, patchset, repo, token, args.force
+                releases, {ch: True}, hosts, patchset, repo, token, args.force,
+                getattr(args, "max_ndk_major", 0),
             )
             if entries:
                 log(
@@ -321,7 +345,8 @@ def discover(args):
         return 0, [], []
 
     entries, release_entries = _collect_for_channels(
-        releases, enabled, hosts, patchset, repo, token, args.force
+        releases, enabled, hosts, patchset, repo, token, args.force,
+        getattr(args, "max_ndk_major", 0),
     )
     return 0, entries, release_entries
 
@@ -350,6 +375,7 @@ def main():
         "--force", action="store_true", help="忽略去重并重建验证；既有 Release 不覆盖"
     )
     ap.add_argument("--dry-run", action="store_true", help="仅打印，不写 GITHUB_OUTPUT")
+    ap.add_argument("--max-ndk-major", type=int, default=0, help="只发现不高于此 NDK major 的版本")
     args = ap.parse_args()
 
     if args.latest_channel:
@@ -357,8 +383,9 @@ def main():
             latest = latest_release(
                 args.latest_channel,
                 token=os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"),
+                host=parse_hosts(args.hosts)[0],
             )
-        except RuntimeError as e:
+        except (RuntimeError, ValueError) as e:
             log(f"[error] {e}")
             return 1
         print(json.dumps(latest, ensure_ascii=False))
@@ -367,6 +394,7 @@ def main():
             with open(gh_env, "a", encoding="utf-8") as f:
                 f.write(f"NDK_TAG={latest['ndk_tag']}\n")
                 f.write(f"INTERNAL={latest['internal']}\n")
+                f.write(f"DOWNLOAD_URL={latest['download_url']}\n")
         return 0
 
     try:

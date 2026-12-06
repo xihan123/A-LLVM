@@ -108,7 +108,7 @@ jobs:
       if: ${{ inputs.ndk_tag == '' && inputs.internal == '' }}
       env:
         GITHUB_TOKEN: ${{ github.token }}
-      run: python scripts/discover_ndk.py --latest-channel "$CHANNEL"
+      run: python scripts/discover_ndk.py --latest-channel "$CHANNEL" --hosts "$HOST"
 
     - name: 计算 our_tag / download_url 默认值
       id: vars

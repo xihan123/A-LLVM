@@ -31,8 +31,40 @@ class DiscoverReleaseTest(unittest.TestCase):
                     "ndk_tag": "r29",
                     "internal": "29.0.14206865",
                     "channel": "stable",
+                    "download_url": "https://dl.google.com/android/repository/android-ndk-r29-linux.zip",
                 },
             )
+
+    def test_r31_linux_uses_release_link(self):
+        release = {
+            "tag_name": "r31-beta1",
+            "body": (
+                'ndkVersion "31.0.16996043" '
+                '<a href="https://dl.google.com/android/repository/'
+                'android-ndk-r31-beta1-linux-x86_64.zip">Linux</a> '
+                '<a href="https://dl.google.com/android/repository/'
+                'android-ndk-r31-beta1-windows.zip">Windows</a>'
+            ),
+        }
+        self.assertEqual(
+            discover_ndk.download_url(release, "linux-x86_64"),
+            "https://dl.google.com/android/repository/android-ndk-r31-beta1-linux-x86_64.zip",
+        )
+        self.assertEqual(
+            discover_ndk.download_url(release, "windows-x86_64"),
+            "https://dl.google.com/android/repository/android-ndk-r31-beta1-windows.zip",
+        )
+        with mock.patch.object(discover_ndk, "gh_get", return_value=(200, [release])):
+            self.assertEqual(
+                discover_ndk.latest_release("beta")["download_url"],
+                discover_ndk.download_url(release, "linux-x86_64"),
+            )
+        windows_only = {
+            "tag_name": "r31-beta1",
+            "body": "https://dl.google.com/android/repository/android-ndk-r31-beta1-windows.zip",
+        }
+        with self.assertRaises(ValueError):
+            discover_ndk.download_url(windows_only, "linux-x86_64")
 
     def test_hosts_are_validated_and_deduplicated(self):
         self.assertEqual(
@@ -41,6 +73,24 @@ class DiscoverReleaseTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             discover_ndk.parse_hosts("darwin-x86_64")
+
+    def test_scheduled_discovery_skips_unsupported_ndk_major(self):
+        args = types.SimpleNamespace(
+            top_n=0, channels="", channel_priority="stable", max_ndk_major=30,
+            hosts="linux-x86_64", force=False, dry_run=True,
+        )
+        upstream = [
+            {"tag_name": "r31", "body": 'ndkVersion "31.0.1"'},
+            {"tag_name": "r30", "body": 'ndkVersion "30.0.16248370"'},
+        ]
+        with (
+            mock.patch.object(discover_ndk, "gh_get", return_value=(200, upstream)),
+            mock.patch.object(discover_ndk, "release_assets", return_value=None),
+            mock.patch.dict(discover_ndk.os.environ, {}, clear=True),
+        ):
+            rc, builds, _ = discover_ndk.discover(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual([entry["ndk_tag"] for entry in builds], ["r30"])
 
     def test_release_assets_distinguish_absent_and_existing(self):
         with mock.patch.object(discover_ndk, "gh_get", return_value=(404, None)):
