@@ -10,6 +10,18 @@ ROOT = Path(__file__).parents[2]
 BASH = os.environ.get("BASH", "bash")
 BEFORE = b"add_subdirectory(Coroutines)\nadd_subdirectory(CFGuard)\nadd_subdirectory(HipStdPar)\n"
 AFTER = BEFORE + b"add_subdirectory(Obfuscation)\n"
+DRIVER_CMAKE_BEFORE = (
+    b"add_clang_library(clangDriver\n"
+    b"  Distro.cpp\n  Driver.cpp\n  DriverOptions.cpp\n"
+    b"  Job.cpp\n  Multilib.cpp\n  MultilibBuilder.cpp\n)\n"
+)
+DRIVER_BEFORE = (
+    b"using namespace clang;\nusing namespace clang::driver;\n"
+    b"using namespace llvm::opt;\n\n"
+    b"std::string GetExecutablePath(const char *Argv0, bool CanonicalPrefixes) {\n"
+    b"      if (IsCrash)\n        break;\n    }\n  }\n\n"
+    b"  // Print the bug report message that would be printed if we did actually\n"
+)
 
 
 class ApplyOverlayTest(unittest.TestCase):
@@ -22,6 +34,12 @@ class ApplyOverlayTest(unittest.TestCase):
         self.cmake = self.llvm / "llvm/lib/Transforms/CMakeLists.txt"
         self.cmake.parent.mkdir(parents=True)
         self.cmake.write_bytes(BEFORE)
+        self.driver_cmake = self.llvm / "clang/lib/Driver/CMakeLists.txt"
+        self.driver_cmake.parent.mkdir(parents=True)
+        self.driver_cmake.write_bytes(DRIVER_CMAKE_BEFORE)
+        self.driver = self.llvm / "clang/tools/driver/driver.cpp"
+        self.driver.parent.mkdir(parents=True)
+        self.driver.write_bytes(DRIVER_BEFORE)
         subprocess.run(["git", "init", "-q", str(self.llvm)], check=True)
         subprocess.run(["git", "-C", str(self.llvm), "config", "core.autocrlf", "false"],
                        check=True)
@@ -48,6 +66,8 @@ class ApplyOverlayTest(unittest.TestCase):
         for major in ("20", "21"):
             with self.subTest(major=major):
                 self.cmake.write_bytes(BEFORE)
+                self.driver_cmake.write_bytes(DRIVER_CMAKE_BEFORE)
+                self.driver.write_bytes(DRIVER_BEFORE)
                 self.patch.write_bytes((ROOT / f"obfuscation/llvm-{major}/registration.patch").read_bytes())
                 if self.overlay.name != f"llvm-{major}":
                     destination = self.overlay.with_name(f"llvm-{major}")
@@ -56,7 +76,8 @@ class ApplyOverlayTest(unittest.TestCase):
                     self.patch = self.overlay / "registration.patch"
                 self.apply(major=major)
                 self.assertEqual(self.cmake.read_bytes(), AFTER)
-                tracked = [self.cmake, self.cmake.parent / "Obfuscation/Pass.cpp"]
+                tracked = [self.cmake, self.driver_cmake, self.driver,
+                           self.cmake.parent / "Obfuscation/Pass.cpp"]
                 for path in tracked:
                     os.utime(path, ns=(1_600_000_000_000_000_000,) * 2)
                 before = [path.stat().st_mtime_ns for path in tracked]
