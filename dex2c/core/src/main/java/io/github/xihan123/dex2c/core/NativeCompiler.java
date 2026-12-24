@@ -13,6 +13,41 @@ public final class NativeCompiler {
     static final List<String> CSE_VMP_SYMBOLS=List.of(
             "_ZN8ndkp_cse3vmp6deriveEPKhS2_S2_Ph",
             "_ZN8ndkp_cse3vmp4openEPKhS2_S2_mPhmS2_");
+    public record ProtectionOptions(
+            int qsegIdleBudgetBytes,
+            String selfCheckEntryMode,
+            Set<String> selfCheckEveryMethods,
+            Set<String> selfCheckOnceMethods,
+            Set<String> selfCheckSampleMethods,
+            int selfCheckSampleRate,
+            boolean selfCheckStrict,
+            boolean enableWatchdog,
+            String watchdogPolicy,
+            int periodicApkRecheckSeconds,
+            boolean vmpHandlerTableRandomize) {
+        public static final int DEFAULT_QSEG_IDLE_BUDGET_BYTES = 1048576;
+        public static final int MIN_QSEG_IDLE_BUDGET_BYTES = 262144;
+        public static final int MAX_QSEG_IDLE_BUDGET_BYTES = 1572864;
+        public static final ProtectionOptions DEFAULT = new ProtectionOptions(
+                DEFAULT_QSEG_IDLE_BUDGET_BYTES, "every", Set.of(), Set.of(), Set.of(), 16,
+                false, false, "degrade", 0, false);
+        public ProtectionOptions {
+            if(qsegIdleBudgetBytes<MIN_QSEG_IDLE_BUDGET_BYTES || qsegIdleBudgetBytes>MAX_QSEG_IDLE_BUDGET_BYTES)
+                throw new IllegalArgumentException("dex2c: qsegIdleBudgetBytes must be 262144..1572864");
+            selfCheckEntryMode=selfCheckEntryMode==null?"every":selfCheckEntryMode;
+            if(!List.of("every","once","sample").contains(selfCheckEntryMode))
+                throw new IllegalArgumentException("dex2c: invalid selfCheckEntryMode: "+selfCheckEntryMode);
+            selfCheckEveryMethods=selfCheckEveryMethods==null?Set.of():Set.copyOf(selfCheckEveryMethods);
+            selfCheckOnceMethods=selfCheckOnceMethods==null?Set.of():Set.copyOf(selfCheckOnceMethods);
+            selfCheckSampleMethods=selfCheckSampleMethods==null?Set.of():Set.copyOf(selfCheckSampleMethods);
+            if(selfCheckSampleRate<1)throw new IllegalArgumentException("dex2c: selfCheckSampleRate must be >= 1");
+            watchdogPolicy=watchdogPolicy==null?"degrade":watchdogPolicy;
+            if(!List.of("degrade","kill").contains(watchdogPolicy))
+                throw new IllegalArgumentException("dex2c: invalid watchdogPolicy: "+watchdogPolicy);
+            if(periodicApkRecheckSeconds!=0 && (periodicApkRecheckSeconds<5 || periodicApkRecheckSeconds>86400))
+                throw new IllegalArgumentException("dex2c: periodicApkRecheckSeconds must be 0 or 5..86400");
+        }
+    }
     public void compile(Path generated,Path output,Path ndk,Path compiler,String library,int minSdk,
                         Path certificate,Path python) throws Exception {
         compile(generated,output,ndk,compiler,library,minSdk,certificate,python,false);
@@ -23,6 +58,14 @@ public final class NativeCompiler {
     }
     public void compile(Path generated,Path output,Path ndk,Path compiler,String library,int minSdk,
                         Path certificate,Path python,boolean segmented,boolean verifyApkSignature) throws Exception {
+        compile(generated,output,ndk,compiler,library,minSdk,certificate,python,segmented,verifyApkSignature,ProtectionOptions.DEFAULT);
+    }
+    public void compile(Path generated,Path output,Path ndk,Path compiler,String library,int minSdk,
+                        Path certificate,Path python,boolean segmented,boolean verifyApkSignature,
+                        ProtectionOptions options) throws Exception {
+        if(options==null)options=ProtectionOptions.DEFAULT;
+        if(options.periodicApkRecheckSeconds()>0 && !verifyApkSignature)
+            throw new IllegalArgumentException("dex2c: periodicApkRecheckSeconds requires verifyApkSignature=true");
         long started=System.nanoTime();
         if(minSdk<26)throw new IllegalArgumentException("dex2c requires minSdk >= 26");
         if(!library.matches("[A-Za-z][A-Za-z0-9_]*"))throw new IllegalArgumentException("invalid dex2c library name");
@@ -91,9 +134,37 @@ public final class NativeCompiler {
         Path rawIr=output.resolve("protected.raw.ll");
         List<Path> stages=new ArrayList<>();
         Path protectedStage=output.resolve("staging/protected");
-        run(command(segmentFlags(hardened,segmented && !symbols.isEmpty(),protectedStage,stages),"-O1","-fno-discard-value-names","-fno-vectorize","-fno-slp-vectorize","-fno-unroll-loops","-DD2C_VMP",
-                "-mllvm","-irobf-vmp","-mllvm","-irobf-vmp-strict","-mllvm","-irobf-selfcheck","-mllvm","-irobf-selfcheck-entry",
-                "-S","-emit-llvm",generated.resolve("protected.cpp").toString(),"-o",rawIr.toString()),output.resolve("vmp.log"));
+        List<String> vmpCommand=new ArrayList<>(command(segmentFlags(hardened,segmented && !symbols.isEmpty(),protectedStage,stages),
+                "-O1","-fno-discard-value-names","-fno-vectorize","-fno-slp-vectorize","-fno-unroll-loops","-DD2C_VMP",
+                "-mllvm","-irobf-vmp","-mllvm","-irobf-vmp-strict","-mllvm","-irobf-selfcheck","-mllvm","-irobf-selfcheck-entry"));
+        boolean tieredRequested=!options.selfCheckEntryMode().equals("every")
+                || !options.selfCheckEveryMethods().isEmpty()
+                || !options.selfCheckOnceMethods().isEmpty()
+                || !options.selfCheckSampleMethods().isEmpty();
+        if(!symbols.isEmpty()) {
+            if(options.selfCheckStrict()) {
+                vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-entry-mode=every"));
+            } else if(tieredRequested) {
+                Map<String,String> vmpMethodMap=parseVmpSelectionMethods(generated.resolve("selection.json"));
+                List<String> everySyms=resolveTierSymbols(vmpMethodMap,symbols,options.selfCheckEveryMethods());
+                List<String> onceSyms=resolveTierSymbols(vmpMethodMap,symbols,options.selfCheckOnceMethods());
+                List<String> sampleSyms=resolveTierSymbols(vmpMethodMap,symbols,options.selfCheckSampleMethods());
+                vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-entry-mode="+options.selfCheckEntryMode()));
+                if(!everySyms.isEmpty())vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-every="+String.join(";",everySyms)));
+                if(!onceSyms.isEmpty())vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-once="+String.join(";",onceSyms)));
+                if(!sampleSyms.isEmpty())vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-sample="+String.join(";",sampleSyms)));
+                vmpCommand.addAll(List.of("-mllvm","-irobf-selfcheck-sample-rate="+options.selfCheckSampleRate()));
+            }
+            if(options.enableWatchdog()) {
+                vmpCommand.addAll(List.of("-mllvm","-irobf-detect-entry=ctor","-mllvm","-irobf-watchdog",
+                        "-mllvm","-irobf-watchdog-policy="+options.watchdogPolicy()));
+            }
+            if(options.vmpHandlerTableRandomize()) {
+                vmpCommand.addAll(List.of("-mllvm","-irobf-vmp-handler-table-randomize"));
+            }
+        }
+        vmpCommand.addAll(List.of("-S","-emit-llvm",generated.resolve("protected.cpp").toString(),"-o",rawIr.toString()));
+        run(vmpCommand,output.resolve("vmp.log"));
         IrIndex rawIndex=new IrIndex(Files.readString(rawIr));
         if(!symbols.isEmpty())verifyHardenedIr(rawIndex,symbols);
         List<String> vmpRechecks=rechecks.stream().filter(symbols::contains).toList();
@@ -103,6 +174,8 @@ public final class NativeCompiler {
         IrIndex index=new IrIndex(Files.readString(ir));
         if(!symbols.isEmpty())verifyHardenedIr(index,symbols);
         Map<String,Integer> postBranches=verifyPostIr(index,symbols);
+        Map<String,String> selfCheckTiers=readSelfCheckTiers(index,symbols,tieredRequested && !options.selfCheckStrict());
+        if(options.vmpHandlerTableRandomize() && !symbols.isEmpty())verifyHandlerRandomization(index,symbols);
         Map<String,byte[]> bytecodes=symbols.isEmpty()?Map.of():segmented?stagedBytecodes(protectedStage,symbols):bytecodes(index,symbols);
         Map<String,byte[]> originalBytecodes=segmented?bytecodes:bytecodes(rawIndex,symbols);
         if(segmented && !symbols.isEmpty())verifySegmentedIrPair(rawIndex,index,symbols);
@@ -114,7 +187,13 @@ public final class NativeCompiler {
         run(command(common,"-Oz","-Xclang","-disable-llvm-passes","-c",ir.toString(),"-o",object.toString()),output.resolve("object.log"));
         if(!irHash.equals(hash(ir)))throw new IOException("dex2c: verified IR changed during object compilation");
         List<String> objects=new ArrayList<>();objects.add(object.toString());
-        if(verifyApkSignature)objects.addAll(ApkVerifierBuild.compile(common,runtime,output,runtimeCache,runtimeKey));
+        if(verifyApkSignature) {
+            List<String> apkCommon=options.periodicApkRecheckSeconds()>0
+                    ?command(common,"-DNDKP_APK_RECHECK_INTERVAL_SEC="+options.periodicApkRecheckSeconds()):common;
+            String apkRuntimeKey=options.periodicApkRecheckSeconds()>0
+                    ?runtimeKey+":recheck="+options.periodicApkRecheckSeconds():runtimeKey;
+            objects.addAll(ApkVerifierBuild.compile(apkCommon,runtime,output,runtimeCache,apkRuntimeKey));
+        }
         if(!allNativeSymbols.isEmpty()) {
             Path nativeIr=output.resolve("native.ll"),nativeObject=output.resolve("native.o");
             List<String> nativeFlags=stringSymbols.isEmpty()?hardened:command(hardened,"-mllvm","-irobf-cse-phi-edges","-mllvm","-switch-to-lookup=false");
@@ -183,7 +262,11 @@ public final class NativeCompiler {
             run(command(common,"-Oz","-fno-lto","-c",imageSource.toString(),"-o",imageObject.toString()),output.resolve("qseg-image.log"));
             objects.add(imageObject.toString());
             Path loaderObject=output.resolve("qseg-runtime.o");
-            cachedRun(command(common,"-Oz","-fno-lto","-c",runtime.resolve("ndkp_qseg_runtime.cpp").toString(),"-o",loaderObject.toString()),output.resolve("qseg-runtime.log"),loaderObject,runtimeCache,runtimeKey);
+            List<String> qsegCommon=options.qsegIdleBudgetBytes()!=ProtectionOptions.DEFAULT_QSEG_IDLE_BUDGET_BYTES
+                    ?command(common,"-DNDKP_QSEG_IDLE_BUDGET_BYTES="+options.qsegIdleBudgetBytes()):common;
+            String qsegRuntimeKey=options.qsegIdleBudgetBytes()!=ProtectionOptions.DEFAULT_QSEG_IDLE_BUDGET_BYTES
+                    ?runtimeKey+":qsegBudget="+options.qsegIdleBudgetBytes():runtimeKey;
+            cachedRun(command(qsegCommon,"-Oz","-fno-lto","-c",runtime.resolve("ndkp_qseg_runtime.cpp").toString(),"-o",loaderObject.toString()),output.resolve("qseg-runtime.log"),loaderObject,runtimeCache,qsegRuntimeKey);
             objects.add(loaderObject.toString());
         }
         Files.createDirectories(packaged.getParent());
@@ -237,7 +320,16 @@ public final class NativeCompiler {
                 +",\"nativeIrSha256\":"+(allNativeSymbols.isEmpty()?"null":Transformer.json(hash(output.resolve("native.ll"))))
                 +",\"librarySha256\":"+Transformer.json(hash(packaged))+",\"libraryBytes\":"+Files.size(packaged)
                 +",\"segmentedData\":"+segmented+",\"containerSha256\":"+(segmented?Transformer.json(hash(container)):"null")
-                +",\"qsegLifetimeAbi\":"+(segmented?1:0)+",\"idlePlaintextBudgetBytes\":"+(segmented?1048576:0)
+                +",\"qsegLifetimeAbi\":"+(segmented?1:0)+",\"idlePlaintextBudgetBytes\":"+(segmented?options.qsegIdleBudgetBytes():0)
+                +",\"selfCheckEntryMode\":"+Transformer.json(options.selfCheckStrict()?"every":options.selfCheckEntryMode())
+                +",\"selfCheckSampleRate\":"+options.selfCheckSampleRate()
+                +",\"selfCheckStrict\":"+options.selfCheckStrict()
+                +",\"selfCheckTiers\":{"+String.join(",",selfCheckTiers.entrySet().stream().map(e->Transformer.json(e.getKey())+":"+Transformer.json(e.getValue())).toList())+"}"
+                +",\"watchdogEnabled\":"+options.enableWatchdog()
+                +",\"watchdogPolicy\":"+(options.enableWatchdog()?Transformer.json(options.watchdogPolicy()):"null")
+                +",\"periodicApkRecheckSeconds\":"+options.periodicApkRecheckSeconds()
+                +",\"vmpHandlerTableRandomize\":"+options.vmpHandlerTableRandomize()
+                +",\"nestedVmp\":false"
                 +",\"vmLifetimePolicies\":{"+(segmented?String.join(",",symbols.stream().map(symbol->
                     Transformer.json(symbol)+":"+Transformer.json(segmentLifetime(index,symbol))).toList()):"")+"}"
                 +",\"containerBytes\":"+(segmented?Files.size(container):0)+",\"segmentsReceiptSha256\":"+(segmented?Transformer.json(hash(output.resolve("segments.json"))):"null")
@@ -332,7 +424,7 @@ public final class NativeCompiler {
     private static final class IrIndex {
         final String text;
         final Map<String,IrFunction> functions=new LinkedHashMap<>();
-        final Map<String,String> metadata=new HashMap<>(),globals=new HashMap<>();
+        final Map<String,String> metadata=new HashMap<>(),globals=new HashMap<>(),attributes=new HashMap<>();
         IrIndex(String text) {
             this.text=text;
             Matcher definitions=Pattern.compile("(?m)^(define [^\\n]*@([A-Za-z0-9_.$]+)\\([^\\n]* \\{)\\n").matcher(text);
@@ -350,6 +442,16 @@ public final class NativeCompiler {
             Matcher code=Pattern.compile("(?m)^@([A-Za-z0-9_.$]+) = ([^\\n]*)$").matcher(text);
             while(code.find())if(globals.put(code.group(1),code.group(2))!=null)
                 throw new IllegalStateException("dex2c: duplicate VM bytecode");
+            Matcher attrs=Pattern.compile("(?m)^attributes #(\\d+) = \\{([^\\n}]*)}").matcher(text);
+            while(attrs.find())attributes.put(attrs.group(1),attrs.group(2));
+        }
+        boolean isWatchdogRuntime(String header) {
+            if(header.contains("\"ndkp.watchdog-runtime\""))return true;
+            Matcher ref=Pattern.compile("#(\\d+)").matcher(header);
+            while(ref.find()) {
+                if(attributes.getOrDefault(ref.group(1),"").contains("\"ndkp.watchdog-runtime\""))return true;
+            }
+            return false;
         }
         VmReceipt receipt(String symbol) {
             IrFunction function=functions.get(symbol);
@@ -502,6 +604,7 @@ public final class NativeCompiler {
         Map<String,Integer> result=new LinkedHashMap<>();
         for(var entry:ir.functions.entrySet()) {
             String header=entry.getValue().header(),name=entry.getKey(),body=entry.getValue().body();
+            if(!required.contains(name) && ir.isWatchdogRuntime(header))continue;
             if(!required.contains(name) && !header.contains("section \".s0\"") && !header.contains("section \".AProtect.text\""))continue;
             Matcher marker=Pattern.compile("!ndkp\\.vmp\\.post !(\\d+)").matcher(header);
             if(!marker.find())throw new IllegalStateException("dex2c: missing VMP post receipt for "+name+" (requires A-LLVM p11)");
@@ -602,6 +705,67 @@ public final class NativeCompiler {
             if(!segmentLifetime(raw,symbol).equals(segmentLifetime(optimized,symbol)))
                 throw new IllegalStateException("segmented VM lifetime changed during optimization: "+symbol);
             verifySegmentLifetime(raw,symbol); verifySegmentLifetime(optimized,symbol);
+        }
+    }
+    private static Map<String,String> parseVmpSelectionMethods(Path selectionPath) throws IOException {
+        Map<String,String> result=new LinkedHashMap<>();
+        if(!Files.isRegularFile(selectionPath))return result;
+        String text=Files.readString(selectionPath);
+        Matcher entry=Pattern.compile("\\{\"method\":\"([^\"]+)\",\"symbol\":\"([^\"]+)\",\"reason\":\"[^\"]*\",\"protection\":\"([^\"]+)\"").matcher(text);
+        while(entry.find()) {
+            if("vmp".equals(entry.group(3)))result.put(entry.group(1),entry.group(2));
+        }
+        return result;
+    }
+    static List<String> resolveTierSymbols(Map<String,String> vmpMethodMap,List<String> symbols,Set<String> patterns) {
+        if(patterns==null || patterns.isEmpty())return List.of();
+        Set<String> symbolSet=new HashSet<>(symbols);
+        Set<String> resolved=new LinkedHashSet<>();
+        for(String raw:patterns) {
+            if(raw==null || raw.isBlank())continue;
+            String pat=raw.strip();
+            if(symbolSet.contains(pat)){resolved.add(pat);continue;}
+            String normalized=pat.contains("/")?pat:normalizeMethodPattern(pat);
+            for(var e:vmpMethodMap.entrySet()) {
+                String method=e.getKey();
+                if(method.equals(pat) || method.equals(normalized)
+                        || method.startsWith(pat+"(") || method.startsWith(normalized+"(")) {
+                    resolved.add(e.getValue());
+                }
+            }
+        }
+        return new ArrayList<>(resolved);
+    }
+    private static String normalizeMethodPattern(String pattern) {
+        int paren=pattern.indexOf('(');
+        String head=paren>=0?pattern.substring(0,paren):pattern;
+        int dot=head.lastIndexOf('.');
+        if(dot<=0)return pattern;
+        return head.substring(0,dot).replace('.','/')+"."+head.substring(dot+1)+(paren>=0?pattern.substring(paren):"");
+    }
+    private static Map<String,String> readSelfCheckTiers(IrIndex ir,List<String> symbols,boolean required) {
+        Map<String,String> tiers=new LinkedHashMap<>();
+        for(String symbol:symbols) {
+            IrFunction fn=ir.functions.get(symbol);
+            Matcher marker=fn==null?null:Pattern.compile("!ndkp\\.selfcheck\\.tier !(\\d+)").matcher(fn.header());
+            if(marker!=null && marker.find()) {
+                Matcher value=Pattern.compile("!\\{!\"([^\"]+)\"}").matcher(ir.metadata.getOrDefault(marker.group(1),""));
+                if(!value.matches())throw new IllegalStateException("dex2c: invalid selfcheck tier metadata for "+symbol);
+                tiers.put(symbol,value.group(1));
+            } else if(required) {
+                throw new IllegalStateException("dex2c: missing selfcheck tier metadata for "+symbol+" (requires updated A-LLVM)");
+            } else {
+                tiers.put(symbol,"every");
+            }
+        }
+        return tiers;
+    }
+    private static void verifyHandlerRandomization(IrIndex ir,List<String> symbols) {
+        for(String symbol:symbols) {
+            String interpreter=ir.receipt(symbol).interpreter();
+            IrFunction fn=ir.functions.get(interpreter);
+            if(fn==null || !fn.header().contains("!ndkp.vmp.handler_randomized"))
+                throw new IllegalStateException("dex2c: missing handler table randomization receipt for "+interpreter);
         }
     }
     private static List<String> command(List<String> prefix,String... arguments) {List<String> result=new ArrayList<>(prefix);result.addAll(List.of(arguments));return result;}

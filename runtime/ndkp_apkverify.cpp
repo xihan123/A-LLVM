@@ -311,7 +311,29 @@ extern "C" int ndkp_verified_apk(uint8_t certificate[32], struct stat* output) {
 extern "C" void ndkp_recheck_apk() {
   uint8_t certificate[32]; verified(certificate, nullptr, true);
 }
+#if defined(NDKP_APK_VERIFY) && defined(NDKP_APK_RECHECK_INTERVAL_SEC) && NDKP_APK_RECHECK_INTERVAL_SEC > 0
+static_assert(NDKP_APK_RECHECK_INTERVAL_SEC >= 5 && NDKP_APK_RECHECK_INTERVAL_SEC <= 86400,
+              "NDKP_APK_RECHECK_INTERVAL_SEC must be 5..86400");
+#include <errno.h>
+#include <time.h>
+static void* ndkp_periodic_apk_recheck_thread(void*) {
+  for (;;) {
+    struct timespec ts{NDKP_APK_RECHECK_INTERVAL_SEC, 0};
+    while (nanosleep(&ts, &ts) != 0 && errno == EINTR) {}
+    ndkp_recheck_apk();
+  }
+  return nullptr;
+}
+static void startPeriodicApkRecheck() {
+  pthread_t thread{};
+  if (pthread_create(&thread, nullptr, ndkp_periodic_apk_recheck_thread, nullptr) != 0) fail();
+  pthread_detach(thread);
+}
+#endif
 // Covers native-only selections and executes before any application constructors.
 __attribute__((constructor(101))) static void verifyBeforeUse() {
   uint8_t certificate[32]; ndkp_verified_apk(certificate, nullptr);
+#if defined(NDKP_APK_VERIFY) && defined(NDKP_APK_RECHECK_INTERVAL_SEC) && NDKP_APK_RECHECK_INTERVAL_SEC > 0
+  startPeriodicApkRecheck();
+#endif
 }

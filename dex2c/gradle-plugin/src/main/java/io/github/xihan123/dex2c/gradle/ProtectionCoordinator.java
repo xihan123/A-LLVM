@@ -97,6 +97,17 @@ final class ProtectionCoordinator {
                 task.getLibraryName().set(library);task.getMinSdk().set(variant.getMinSdk().getApiLevel());
                 task.getSegmentedData().set(methods && dex.getSegmentedData().get());
                 task.getVerifyApkSignature().set(verifySignature);
+                task.getQsegIdleBudgetBytes().set(methods ? dex.getQsegIdleBudgetBytes().get() : 1048576);
+                task.getSelfCheckEntryMode().set(methods ? dex.getSelfCheckEntryMode().get() : "every");
+                task.getSelfCheckEveryMethods().set(methods ? dex.getSelfCheckEveryMethods().get() : java.util.Set.of());
+                task.getSelfCheckOnceMethods().set(methods ? dex.getSelfCheckOnceMethods().get() : java.util.Set.of());
+                task.getSelfCheckSampleMethods().set(methods ? dex.getSelfCheckSampleMethods().get() : java.util.Set.of());
+                task.getSelfCheckSampleRate().set(methods ? dex.getSelfCheckSampleRate().get() : 16);
+                task.getSelfCheckStrict().set(methods && dex.getSelfCheckStrict().get());
+                task.getEnableWatchdog().set(methods && dex.getEnableWatchdog().get());
+                task.getWatchdogPolicy().set(methods ? dex.getWatchdogPolicy().get() : "degrade");
+                task.getPeriodicApkRecheckSeconds().set(methods ? dex.getPeriodicApkRecheckSeconds().get() : 0);
+                task.getVmpHandlerTableRandomize().set(methods && dex.getVmpHandlerTableRandomize().get());
                 task.getOutputDirectory().set(project.getLayout().getBuildDirectory().dir("intermediates/dex2c/"+name+"/native"));
                 task.getJniDirectory().set(task.getOutputDirectory().dir("jniLibs"));
                 task.getAssetsDirectory().set(task.getOutputDirectory().dir("assets"));

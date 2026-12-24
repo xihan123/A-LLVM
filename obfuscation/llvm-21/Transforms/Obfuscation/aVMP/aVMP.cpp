@@ -5187,6 +5187,12 @@ static void cleanupVMPFusionHelpers(Module &M) {
     }
 }
 
+static cl::opt<bool> EnableVMPHandlerTableRandomize(
+    "irobf-vmp-handler-table-randomize", cl::init(false), cl::NotHidden,
+    cl::desc("Opt-in: randomize interpreter handler dispatch decision tree "
+             "and basic-block layout (default: off)."),
+    cl::ZeroOrMore);
+
 static bool randomizeVmOpcodeDispatch(Function *Clone,
                                       uint64_t FunctionKey,
                                       GlobalVariable *SaltGV,
@@ -5241,6 +5247,110 @@ static bool randomizeVmOpcodeDispatch(Function *Clone,
     Function *F = SwitchBB->getParent();
     LLVMContext &Ctx = F->getContext();
     std::string BaseName = "vmp.dispatch." + vmpHex64(FunctionKey);
+    if (EnableVMPHandlerTableRandomize) {
+        const unsigned BitWidth = OpcodeTy->getBitWidth();
+        const uint64_t MaskBits = BitWidth >= 64 ? ~0ULL : ((1ULL << BitWidth) - 1ULL);
+        uint64_t Mask = vmpSplitmix64NextLocal(State) & MaskBits;
+        if (Mask == 0)
+            Mask = 0x5aULL & MaskBits;
+
+        struct MaskedTreeCase {
+            uint64_t Key;
+            BasicBlock *Dest;
+        };
+        std::vector<MaskedTreeCase> TreeCases;
+        TreeCases.reserve(Cases.size());
+        for (const VMPDispatchCase &C : Cases) {
+            TreeCases.push_back({(C.Value->getZExtValue() ^ Mask) & MaskBits, C.Dest});
+        }
+        std::sort(TreeCases.begin(), TreeCases.end(),
+                  [](const MaskedTreeCase &A, const MaskedTreeCase &B) {
+                      return A.Key < B.Key;
+                  });
+
+        IRBuilder<> EntryBuilder(SI);
+        Value *MaskedOp = EntryBuilder.CreateXor(
+            OpcodeValue, ConstantInt::get(OpcodeTy, Mask), "vmp.dispatch.masked");
+
+        struct TreeBuilder {
+            Function *F;
+            LLVMContext &Ctx;
+            BasicBlock *SwitchBB;
+            BasicBlock *DefaultDest;
+            Value *MaskedOp;
+            IntegerType *OpcodeTy;
+            GlobalVariable *SaltGV;
+            const std::string &BaseName;
+            const std::vector<MaskedTreeCase> &TreeCases;
+            size_t NodeIdx = 0;
+
+            BasicBlock *build(size_t Lo, size_t Hi) {
+                size_t Mid = Lo + (Hi - Lo) / 2;
+                BasicBlock *EqBB = BasicBlock::Create(
+                    Ctx, BaseName + ".t" + std::to_string(NodeIdx++), F);
+                BasicBlock *CaseDest = TreeCases[Mid].Dest;
+                addPhiIncomingForNewDispatchPred(CaseDest, SwitchBB, EqBB);
+
+                IRBuilder<> B(EqBB);
+                Constant *MidC = ConstantInt::get(OpcodeTy, TreeCases[Mid].Key);
+                Value *LHS = MaskedOp;
+                Value *RHS = MidC;
+                if (SaltGV && SaltGV->getValueType()->isIntegerTy(64)) {
+                    LoadInst *SaltA = B.CreateLoad(SaltGV->getValueType(), SaltGV,
+                                                   "vmp.dispatch.salt.a");
+                    LoadInst *SaltB = B.CreateLoad(SaltGV->getValueType(), SaltGV,
+                                                   "vmp.dispatch.salt.b");
+                    SaltA->setVolatile(true);
+                    SaltB->setVolatile(true);
+                    LHS = B.CreateXor(MaskedOp, B.CreateTrunc(SaltA, OpcodeTy));
+                    RHS = B.CreateXor(MidC, B.CreateTrunc(SaltB, OpcodeTy));
+                }
+                Value *EqCond = B.CreateICmpEQ(LHS, RHS);
+
+                const bool HasLeft = (Lo < Mid);
+                const bool HasRight = (Mid + 1 < Hi);
+                BasicBlock *FalseDest = nullptr;
+                if (!HasLeft && !HasRight) {
+                    FalseDest = DefaultDest;
+                    addPhiIncomingForNewDispatchPred(DefaultDest, SwitchBB, EqBB);
+                } else if (!HasLeft) {
+                    FalseDest = build(Mid + 1, Hi);
+                } else if (!HasRight) {
+                    FalseDest = build(Lo, Mid);
+                } else {
+                    BasicBlock *SplitBB = BasicBlock::Create(
+                        Ctx, BaseName + ".s" + std::to_string(NodeIdx++), F);
+                    BasicBlock *LeftBB = build(Lo, Mid);
+                    BasicBlock *RightBB = build(Mid + 1, Hi);
+                    IRBuilder<> SB(SplitBB);
+                    Value *LtCond = SB.CreateICmpULT(MaskedOp, MidC);
+                    SB.CreateCondBr(LtCond, LeftBB, RightBB);
+                    FalseDest = SplitBB;
+                }
+                B.CreateCondBr(EqCond, CaseDest, FalseDest);
+                return EqBB;
+            }
+        } Builder{F, Ctx, SwitchBB, DefaultDest, MaskedOp, OpcodeTy, SaltGV, BaseName, TreeCases};
+
+        BasicBlock *RootBB = Builder.build(0, TreeCases.size());
+        EntryBuilder.CreateBr(RootBB);
+        SI->eraseFromParent();
+
+        for (BasicBlock *Dest : OriginalDestinations) {
+            removePhiIncomingForOldDispatchPred(Dest, SwitchBB);
+        }
+        removeUnreachableBlocks(*Clone);
+
+        if (isIRObfuscationDebugEnabled()) {
+            errs() << "[VMP_DISPATCH_RANDOMIZE] clone=" << F->getName()
+                   << " cases=" << TreeCases.size()
+                   << " style=masked-balanced-tree"
+                   << " key=0x" << Twine::utohexstr(FunctionKey)
+                   << "\n";
+        }
+        return true;
+    }
+
     std::vector<BasicBlock *> TestBlocks;
     TestBlocks.reserve(Cases.size());
     for (size_t I = 0; I < Cases.size(); ++I) {
@@ -5384,6 +5494,31 @@ static Function *cloneVmInterpreterForFunction(Module *M,
         report_fatal_error("VMP: private opcode dispatch specialization failed");
 
     pinInterpreterTLSAddresses(*Clone);
+
+    if (EnableVMPHandlerTableRandomize) {
+        std::vector<BasicBlock *> NonEntryBBs;
+        for (BasicBlock &BB : *Clone) {
+            if (&BB != &Clone->getEntryBlock())
+                NonEntryBBs.push_back(&BB);
+        }
+        if (NonEntryBBs.size() > 1) {
+            uint64_t LayoutState = FunctionKey ^ 0x517cc1b727220a95ULL;
+            if (LayoutState == 0)
+                LayoutState = 0x9e3779b97f4a7c15ULL;
+            for (size_t I = NonEntryBBs.size(); I > 1; --I) {
+                uint64_t R = vmpSplitmix64NextLocal(LayoutState);
+                size_t J = static_cast<size_t>(R % I);
+                std::swap(NonEntryBBs[I - 1], NonEntryBBs[J]);
+            }
+            BasicBlock *Prev = &Clone->getEntryBlock();
+            for (BasicBlock *BB : NonEntryBBs) {
+                BB->moveAfter(Prev);
+                Prev = BB;
+            }
+        }
+        Clone->setMetadata("ndkp.vmp.handler_randomized",
+                           MDNode::get(M->getContext(), {}));
+    }
 
     if (isIRObfuscationDebugEnabled()) {
         errs() << "[VMP_INTERPRETER_CLONE] function=" << TargetFunction->getName()

@@ -46,7 +46,13 @@ struct State {
   uint64_t clock = 0;
 };
 State& state() { static State value; return value; }
-constexpr size_t IdleBudget = 1u << 20;
+#ifndef NDKP_QSEG_IDLE_BUDGET_BYTES
+#define NDKP_QSEG_IDLE_BUDGET_BYTES (1u << 20)
+#endif
+static_assert(NDKP_QSEG_IDLE_BUDGET_BYTES >= (256u << 10) &&
+                  NDKP_QSEG_IDLE_BUDGET_BYTES <= 1572864u,
+              "QSEG idle plaintext budget must stay within 256 KiB..1.5 MiB");
+constexpr size_t IdleBudget = NDKP_QSEG_IDLE_BUDGET_BYTES;
 size_t mappingSize(size_t size) {
   static const long page = sysconf(_SC_PAGESIZE);
   if (page <= 0 || (page & (page - 1))) fail();

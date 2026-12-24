@@ -20,6 +20,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Transforms/Obfuscation/SelfCheck.h"
 #include "llvm/Transforms/Obfuscation/CertBind.h"
 #include "llvm/Transforms/Obfuscation/DetectUtils.h"
@@ -87,7 +88,77 @@ static cl::opt<std::string>
                             "pages (RX PT_LOAD segments, best-effort), or all."),
                    cl::ZeroOrMore);
 
+// 入口自校验分层（默认 every，保持历史产物 100% 向后兼容）：
+//   every  — 每次入口均完整校验（安全门默认）
+//   once   — 进程生命周期内首次入口完整校验，后续复用已校验摘要（跳过即密钥失配）
+//   sample — 首次入口必检，后续按 1/N 随机采样校验（默认 N=16）
+// 优先级：-irobf-selfcheck-every > -irobf-selfcheck-once > -irobf-selfcheck-sample > -irobf-selfcheck-entry-mode。
+// 加载期完整构造器（ndkp_selfcheck_verify）始终保留。
+static cl::opt<std::string>
+    SelfCheckEntryMode("irobf-selfcheck-entry-mode", cl::init("every"),
+                       cl::NotHidden,
+                       cl::desc("Default entry self-check tier when -irobf-selfcheck-entry "
+                                "is enabled: every (default), once, or sample."),
+                       cl::ZeroOrMore);
+
+static cl::opt<std::string>
+    SelfCheckEveryList("irobf-selfcheck-every", cl::init(""), cl::NotHidden,
+                       cl::desc("Semicolon-separated function names forced to every-call "
+                                "entry self-check."),
+                       cl::ZeroOrMore);
+
+static cl::opt<std::string>
+    SelfCheckOnceList("irobf-selfcheck-once", cl::init(""), cl::NotHidden,
+                      cl::desc("Semicolon-separated function names using once-per-process "
+                               "entry self-check."),
+                      cl::ZeroOrMore);
+
+static cl::opt<std::string>
+    SelfCheckSampleList("irobf-selfcheck-sample", cl::init(""), cl::NotHidden,
+                        cl::desc("Semicolon-separated function names using random-sampled "
+                                 "entry self-check."),
+                        cl::ZeroOrMore);
+
+static cl::opt<unsigned>
+    SelfCheckSampleRate("irobf-selfcheck-sample-rate", cl::init(16u),
+                        cl::NotHidden,
+                        cl::desc("1-in-N sampling denominator for sample entry self-check "
+                                 "tier (default: 16; must be >= 1)."),
+                        cl::ZeroOrMore);
+
 namespace {
+
+enum class EntryCheckTier { Every, Once, Sample };
+
+static EntryCheckTier parseEntryCheckTier(StringRef Mode) {
+  if (Mode == "every")
+    return EntryCheckTier::Every;
+  if (Mode == "once")
+    return EntryCheckTier::Once;
+  if (Mode == "sample")
+    return EntryCheckTier::Sample;
+  report_fatal_error(Twine("-irobf-selfcheck-entry-mode must be every, once, or sample (got '") +
+                     Mode + "')");
+}
+
+static StringSet<> parseNameList(StringRef Raw) {
+  StringSet<> Names;
+  while (!Raw.empty()) {
+    auto [Head, Tail] = Raw.split(';');
+    StringRef Item = Head.trim();
+    if (!Item.empty())
+      Names.insert(Item);
+    Raw = Tail;
+  }
+  return Names;
+}
+
+static uint64_t nextRandomU64(CryptoUtils &Random) {
+  uint64_t V = 0;
+  for (int K = 0; K < 8; ++K)
+    V |= static_cast<uint64_t>(Random.get_uint8_t()) << (8 * K);
+  return V;
+}
 
 // 与 createCheckOneFunc 生成的运行期 FNV-1a64 保持一致。
 static uint64_t selfcheckFnv1a64(StringRef Bytes) {
@@ -645,6 +716,13 @@ bool SelfCheck::runOnModule(Module &M) {
   const std::string Scope = SelfCheckScope;
   if (Scope != "blob")
     report_fatal_error("-irobf-selfcheck-scope only supports blob; pages/all are not implemented");
+  const EntryCheckTier DefaultTier = parseEntryCheckTier(SelfCheckEntryMode);
+  const unsigned SampleRate = SelfCheckSampleRate;
+  if (SampleRate == 0)
+    report_fatal_error("-irobf-selfcheck-sample-rate must be >= 1");
+  const StringSet<> EverySet = parseNameList(SelfCheckEveryList);
+  const StringSet<> OnceSet = parseNameList(SelfCheckOnceList);
+  const StringSet<> SampleSet = parseNameList(SelfCheckSampleList);
 #if NDKP_SELFCHECK_HAS_SEGMENTED
   if (HmacMode && isSegmentedDataEnabled())
     report_fatal_error("-irobf-selfcheck-hmac is not supported with "
@@ -812,6 +890,9 @@ bool SelfCheck::runOnModule(Module &M) {
             (SI->getMetadata(NdkpVmpKeyEntryMD) ||
              isa<ConstantInt>(SI->getValueOperand())))
           Stores.push_back(SI);
+    CryptoUtils SampleRandom;
+    Type *Int32Ty = Type::getInt32Ty(Ctx);
+    unsigned TierEveryCount = 0, TierOnceCount = 0, TierSampleCount = 0;
     for (StoreInst *SI : Stores) {
       IRBuilder<> IB(SI);
       LoadInst *Ld = IB.CreateLoad(Int64Ty, RuntimeAccGV);
@@ -819,39 +900,162 @@ bool SelfCheck::runOnModule(Module &M) {
       Value *Biased = IB.CreateXor(SI->getValueOperand(), ExpAccC);
       if (isSelfCheckEntryEnabled()) {
         // Recheck only this entry's blob; no shared accumulator writes on hot paths.
+        Function *Fn = SI->getFunction();
+        StringRef FnName = Fn->getName();
         const Blob *Current = nullptr;
         for (const Blob &Bl : Blobs)
-          if (Bl.GV->getName() == ("gv_code_seg_" + SI->getFunction()->getName()).str())
+          if (Bl.GV->getName() == ("gv_code_seg_" + FnName).str())
             Current = &Bl;
         if (!Current)
           report_fatal_error("selfcheck-entry cannot identify VMP entry bytecode");
-        Value *Hash = nullptr;
-        if (HmacMode) {
-          Hash = IB.CreateCall(
-              HmacOne,
-              {Current->LabelGV, ConstantInt::get(Int64Ty, Current->LabelLen),
-               Current->GV, ConstantInt::get(Int64Ty, Current->Len),
-               Current->TagGV, HmacKeyPtr});
+
+        EntryCheckTier Tier = DefaultTier;
+        if (EverySet.contains(FnName))
+          Tier = EntryCheckTier::Every;
+        else if (OnceSet.contains(FnName))
+          Tier = EntryCheckTier::Once;
+        else if (SampleSet.contains(FnName))
+          Tier = EntryCheckTier::Sample;
+
+        std::string TierLabel = "every";
+        if (Tier == EntryCheckTier::Once) {
+          TierLabel = "once";
+          ++TierOnceCount;
+        } else if (Tier == EntryCheckTier::Sample) {
+          TierLabel = "sample:" + std::to_string(SampleRate);
+          ++TierSampleCount;
         } else {
+          ++TierEveryCount;
+        }
+        Fn->setMetadata("ndkp.selfcheck.tier",
+                        MDNode::get(Ctx, {MDString::get(Ctx, TierLabel)}));
+
+        auto emitBlobCheck = [&](IRBuilder<> &CB) -> Value * {
+          if (HmacMode) {
+            return CB.CreateCall(
+                HmacOne,
+                {Current->LabelGV, ConstantInt::get(Int64Ty, Current->LabelLen),
+                 Current->GV, ConstantInt::get(Int64Ty, Current->Len),
+                 Current->TagGV, HmacKeyPtr});
+          }
 #if NDKP_SELFCHECK_HAS_SEGMENTED
-          Hash = IB.CreateCall(CheckOne, {
-              segmentVMData(IB, Current->GV, true), ConstantInt::get(Int64Ty, Current->Len),
+          Value *H = CB.CreateCall(CheckOne, {
+              segmentVMData(CB, Current->GV, true), ConstantInt::get(Int64Ty, Current->Len),
               ConstantInt::get(Int64Ty, Current->Expected)});
-          releaseVMData(IB, Current->GV);
+          releaseVMData(CB, Current->GV);
+          return H;
 #else
-          Hash = IB.CreateCall(CheckOne, {Current->GV,
+          return CB.CreateCall(CheckOne, {Current->GV,
                                           ConstantInt::get(Int64Ty, Current->Len),
                                           ConstantInt::get(Int64Ty, Current->Expected)});
 #endif
+        };
+
+        Constant *ExpectedC = ConstantInt::get(Int64Ty, Current->Expected);
+        if (Tier == EntryCheckTier::Every ||
+            (Tier == EntryCheckTier::Sample && SampleRate == 1)) {
+          Value *Hash = emitBlobCheck(IB);
+          Biased = IB.CreateXor(Biased, IB.CreateXor(Hash, ExpectedC));
+          SI->setOperand(0, IB.CreateXor(Biased, Ld));
+        } else {
+          // once / sample 分层：状态全局置零初始化，若绕过校验则缓存哈希仍为 0 != Expected，
+          // 依然破坏 vmp_shared_vm_function_key（fail-closed）。
+          const bool IsOnce = (Tier == EntryCheckTier::Once);
+          std::string Prefix = IsOnce ? "ndkp_selfcheck_once_" : "ndkp_selfcheck_sample_";
+          std::string FlagName = Prefix + "flag_" + FnName.str();
+          std::string HashName = Prefix + "hash_" + FnName.str();
+          GlobalVariable *FlagGV = M.getGlobalVariable(FlagName, /*AllowInternal=*/true);
+          if (!FlagGV) {
+            FlagGV = new GlobalVariable(M, Int32Ty, /*isConstant=*/false,
+                                        GlobalValue::InternalLinkage,
+                                        ConstantInt::get(Int32Ty, 0), FlagName);
+            FlagGV->setSection(".AProtect.data");
+            FlagGV->setAlignment(Align(4));
+            FlagGV->setMetadata("noobf", MDNode::get(Ctx, {}));
+          }
+          GlobalVariable *HashGV = M.getGlobalVariable(HashName, /*AllowInternal=*/true);
+          if (!HashGV) {
+            HashGV = new GlobalVariable(M, Int64Ty, /*isConstant=*/false,
+                                        GlobalValue::InternalLinkage,
+                                        ConstantInt::get(Int64Ty, 0), HashName);
+            HashGV->setSection(".AProtect.data");
+            HashGV->setAlignment(Align(8));
+            HashGV->setMetadata("noobf", MDNode::get(Ctx, {}));
+          }
+
+          BasicBlock *CurBB = SI->getParent();
+          BasicBlock *MergeBB = CurBB->splitBasicBlock(SI, "ndkp.sc.merge");
+          BasicBlock *RunBB = BasicBlock::Create(Ctx, "ndkp.sc.run", Fn, MergeBB);
+          BasicBlock *SkipBB = BasicBlock::Create(Ctx, "ndkp.sc.skip", Fn, MergeBB);
+
+          Instruction *OldTerm = CurBB->getTerminator();
+          IRBuilder<> CB(OldTerm);
+          LoadInst *FlagVal = CB.CreateLoad(Int32Ty, FlagGV, "sc.flag");
+          FlagVal->setAtomic(AtomicOrdering::Acquire);
+          FlagVal->setAlignment(Align(4));
+          Value *FirstCall = CB.CreateICmpEQ(FlagVal, ConstantInt::get(Int32Ty, 0), "sc.first");
+          Value *NeedCheck = FirstCall;
+          if (!IsOnce) {
+            std::string StateName = Prefix + "state_" + FnName.str();
+            GlobalVariable *StateGV = M.getGlobalVariable(StateName, /*AllowInternal=*/true);
+            if (!StateGV) {
+              uint64_t Seed = nextRandomU64(SampleRandom) | 1ULL;
+              StateGV = new GlobalVariable(M, Int64Ty, /*isConstant=*/false,
+                                           GlobalValue::InternalLinkage,
+                                           ConstantInt::get(Int64Ty, Seed), StateName);
+              StateGV->setSection(".AProtect.data");
+              StateGV->setAlignment(Align(8));
+              StateGV->setMetadata("noobf", MDNode::get(Ctx, {}));
+            }
+            uint64_t Step = (nextRandomU64(SampleRandom) ^ 0x9e3779b97f4a7c15ULL) | 1ULL;
+            AtomicRMWInst *RawCtr = CB.CreateAtomicRMW(
+                AtomicRMWInst::Add, StateGV, ConstantInt::get(Int64Ty, Step),
+                Align(8), AtomicOrdering::Monotonic);
+            Value *M1 = CB.CreateXor(RawCtr, CB.CreateLShr(RawCtr, 30));
+            Value *M2 = CB.CreateMul(M1, ConstantInt::get(Int64Ty, 0xbf58476d1ce4e5b9ULL));
+            Value *M3 = CB.CreateXor(M2, CB.CreateLShr(M2, 27));
+            Value *M4 = CB.CreateMul(M3, ConstantInt::get(Int64Ty, 0x94d049bb133111ebULL));
+            Value *Mix = CB.CreateXor(M4, CB.CreateLShr(M4, 31));
+            Value *Rem = CB.CreateURem(Mix, ConstantInt::get(Int64Ty, SampleRate));
+            Value *SampleHit = CB.CreateICmpEQ(Rem, ConstantInt::get(Int64Ty, 0), "sc.hit");
+            NeedCheck = CB.CreateOr(FirstCall, SampleHit, "sc.need");
+          }
+          CB.CreateCondBr(NeedCheck, RunBB, SkipBB);
+          OldTerm->eraseFromParent();
+
+          IRBuilder<> RB(RunBB);
+          Value *RunHash = emitBlobCheck(RB);
+          StoreInst *SaveHash = RB.CreateStore(RunHash, HashGV);
+          SaveHash->setVolatile(true);
+          SaveHash->setAlignment(Align(8));
+          StoreInst *SetFlag = RB.CreateStore(ConstantInt::get(Int32Ty, 1), FlagGV);
+          SetFlag->setAtomic(AtomicOrdering::Release);
+          SetFlag->setAlignment(Align(4));
+          BasicBlock *RunEndBB = RB.GetInsertBlock();
+          RB.CreateBr(MergeBB);
+
+          IRBuilder<> SB(SkipBB);
+          LoadInst *CachedHash = SB.CreateLoad(Int64Ty, HashGV, "sc.cached");
+          CachedHash->setVolatile(true);
+          CachedHash->setAlignment(Align(8));
+          SB.CreateBr(MergeBB);
+
+          IRBuilder<> MB(SI);
+          PHINode *HashPhi = MB.CreatePHI(Int64Ty, 2, "sc.hash");
+          HashPhi->addIncoming(RunHash, RunEndBB);
+          HashPhi->addIncoming(CachedHash, SkipBB);
+          Value *Folded = MB.CreateXor(Biased, MB.CreateXor(HashPhi, ExpectedC));
+          SI->setOperand(0, MB.CreateXor(Folded, Ld));
         }
-        Biased = IB.CreateXor(Biased, IB.CreateXor(
-            Hash, ConstantInt::get(Int64Ty, Current->Expected)));
+      } else {
+        SI->setOperand(0, IB.CreateXor(Biased, Ld));
       }
-      SI->setOperand(0, IB.CreateXor(Biased, Ld));
     }
     if (isIRObfuscationDebugEnabled())
       errs() << "[NDKP] selfcheck: folded integrity into " << Stores.size()
-             << " VM entry-stub key store(s) (defense-in-depth)\n";
+             << " VM entry-stub key store(s) (every=" << TierEveryCount
+             << " once=" << TierOnceCount << " sample=" << TierSampleCount
+             << " rate=1/" << SampleRate << ")\n";
   }
 
   return true;
