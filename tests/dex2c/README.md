@@ -32,7 +32,7 @@ Example (PowerShell, from the repository root; substitute your new evidence root
 fixed expected contract, NDK and compiler paths):
 
 ```powershell
-$python = 'F:/Python/Python314/python.exe'
+$python = 'python'
 $fixture = '<new-evidence-root>/accepted-fixture'
 $contract = '<existing-frozen-evidence>/expected-contract.json'
 $coldBegin = '<new-evidence-root>/cold-begin.json'

@@ -109,10 +109,10 @@ FDE 与线性扫描估计分别标记方法/置信度；无 `.eh_frame` 时允�
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/final
 ```
 
-设备：OnePlus GM1901 / OnePlus 7，Android 17 / API 37，arm64-v8a，SELinux Enforcing；NDK r30 `30.0.16248370`，LLVM `21.0.0git`，未启用 `-irobf-rootdetect`。脚本报告和逐命令输出位于 `tests/main-entry/out/final/report.json`。
+设备：Android 17 / API 37 / ARM64 测试设备，arm64-v8a，SELinux Enforcing；NDK r30 `30.0.16248370`，LLVM `21.0.0git`，未启用 `-irobf-rootdetect`。脚本报告和逐命令输出位于 `tests/main-entry/out/final/report.json`。
 
 | 验收项 | 结果 | 证据 |
 | --- | --- | --- |
@@ -140,10 +140,10 @@ RESULT child=19543 signal=9 exit=-1 timeout=0
 
 ## ctor 真机继续验证：最小 demo 与三轮汇总（2026-12-01）
 
-仍为 OnePlus GM1901 / OnePlus 7，arm64-v8a；getprop 报告 Android 17 / API 37，SELinux Enforcing。编译器 SHA256 与首轮相同（3314257f…ab60c1e），NDK r30 30.0.16248370；未开 rootdetect。继续阶段仅重新编译测试产物，没有重建或修改 overlay。
+仍为 Android 17 / API 37 / ARM64 测试设备，arm64-v8a；getprop 报告 Android 17 / API 37，SELinux Enforcing。编译器 SHA256 与首轮相同（3314257f…ab60c1e），NDK r30 30.0.16248370；未开 rootdetect。继续阶段仅重新编译测试产物，没有重建或修改 overlay。
 
 ```powershell
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/demo-final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/demo-final
 ```
 
 ```text
@@ -169,12 +169,12 @@ d-budget: 通过（本轮 40/40 在保守上界 5 ms 内）
 
 ## ctor 验证补充：分段测量与 kill fallback（2026-12-01）
 
-继续在同一 GM1901 / OnePlus 7 真机测试，getprop 为 Android 17 / API 37 / arm64-v8a；NDK r30 和 Clang SHA256 未变，未开 rootdetect。仅改测试，pass 未修复。
+继续在同一 Android 17 / API 37 / ARM64 测试设备真机测试，getprop 为 Android 17 / API 37 / arm64-v8a；NDK r30 和 Clang SHA256 未变，未开 rootdetect。仅改测试，pass 未修复。
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 30 --out tests/main-entry/out/phases-fallback
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 1 --out tests/main-entry/out/loader-check
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 30 --out tests/main-entry/out/phases-fallback
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 1 --out tests/main-entry/out/loader-check
 ```
 
 ```text
@@ -205,7 +205,7 @@ device-clean-files / device-clean-directory: exit=0（两轮）
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 10 --out tests/main-entry/out/pass-fix-device
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 10 --out tests/main-entry/out/pass-fix-device
 ```
 
 ```text
@@ -219,7 +219,7 @@ f-ir-roundtrip: 通过（8/8受保护变体）
 device_check.py exit=0；设备文件和目录清理exit=0
 ```
 
-同一 OnePlus GM1901 / OnePlus 7，getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；NDK r30 30.0.16248370。测试使用目录内的隔离候选 NDK，sysroot/运行库保持官方内容；未开启 rootdetect。到105入口的计时范围：
+同一 Android 17 / API 37 / ARM64 测试设备，getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；NDK r30 30.0.16248370。测试使用目录内的隔离候选 NDK，sysroot/运行库保持官方内容；未开启 rootdetect。到105入口的计时范围：
 
 | 变体 | 样本数 | 最小—最大（ms） |
 | --- | ---: | ---: |
@@ -260,7 +260,7 @@ python -B -m unittest discover -s tests/main-entry -p 'test_*.py' -v
 python -B -m unittest discover -s tests/redteam -p 'test_*.py' -v
 ```
 
-新增测试 3 项 scope 回归、main-entry 8 项单测、redteam 31 项单测均通过；ABI、string-enc、build-system-smoke、anti-tamper、cert-bind、fingerprint-scrub、raw-codegen 和 redteam baseline 回归均退出 0。设备报告为 OnePlus GM1901 / API 37 / arm64-v8a，未启用 `-irobf-rootdetect`，main-entry 当前矩阵 a/b/c/d/e/f 均通过。
+新增测试 3 项 scope 回归、main-entry 8 项单测、redteam 31 项单测均通过；ABI、string-enc、build-system-smoke、anti-tamper、cert-bind、fingerprint-scrub、raw-codegen 和 redteam baseline 回归均退出 0。设备报告为 Android API 37 / ARM64 测试设备 / arm64-v8a，未启用 `-irobf-rootdetect`，main-entry 当前矩阵 a/b/c/d/e/f 均通过。
 
 ### 未完成 / 已知限制
 
@@ -276,7 +276,7 @@ python -B -m unittest discover -s tests/redteam -p 'test_*.py' -v
 python -B -m unittest discover -s tests/main-entry -p 'test_*.py' -v
 python -B -m unittest discover -s tests/redteam -p 'test_*.py' -v
 python -B tests/main-entry/test_scope.py --clang build/bin/clang.exe --work-dir tests/main-entry/out/scope-final2
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/current-final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/current-final
 ```
 
 | 验收项 | 结果 | 证据 |
@@ -288,7 +288,7 @@ python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/
 | e kill 失败 fallback | 通过 | 将自杀信号改为 0 后，8/8 变体均进入 `exit_group(127)`，debug/release 输出符合契约。 |
 | f 受保护 IR roundtrip | 通过 | 8 个受保护 fixture 的生成 LLVM IR 均重新编译为 object。 |
 
-设备：OnePlus GM1901（OnePlus 7），Android API 37，arm64-v8a，SELinux Enforcing；NDK r30 `30.0.16248370`，未启用 `-irobf-rootdetect`。scope 回归 3/3、main-entry 单测 8/8、redteam 单测 32/32；设备脚本 exit=0。原始报告保存在 `tests/main-entry/out/current-final/report.json`，该目录按 `.gitignore` 忽略。
+设备：Android API 37 / ARM64 测试设备，arm64-v8a，SELinux Enforcing；NDK r30 `30.0.16248370`，未启用 `-irobf-rootdetect`。scope 回归 3/3、main-entry 单测 8/8、redteam 单测 32/32；设备脚本 exit=0。原始报告保存在 `tests/main-entry/out/current-final/report.json`，该目录按 `.gitignore` 忽略。
 
 ### 未完成 / 已知限制
 

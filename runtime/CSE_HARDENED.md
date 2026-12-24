@@ -183,7 +183,7 @@ python tests/cse-hardened/scoped_test.py --work-dir build/cse-scoped \
 p30 正式结果位于 `work/m3-cse-scoped-p30/scoped-fixture-3/build.json` 和 `results.json`，
 逐命令保存 argv、cwd、rc、原始 stdout/stderr 和哈希。O0/O2 原生及 bound IR、独立 runtime
 的两个 strict crypto 入口和真实 post、24 个 IR 编译拒绝例、实际 C++ 65536 对齐拒绝例与
-两个 return block 的反序释放均通过。OnePlus 7 / GM1901 / API 37 / ARM64 / 4 KiB 上 22
+两个 return block 的反序释放均通过。Android API 37 / ARM64 / 4 KiB 测试设备上 22
 例全部符合预期：七个 native 正例/默认关闭控制退出 0，四个原生 guard/tag 攻击退出 127，
 四个遗漏全页擦除、真实 unmap、RO 或 release 的 observer 控制退出 90；签名 O0/O2 主进程和
 O2 `:worker` 三例退出 0，错证书、错包名、tag 和 guard 四例退出 127，无明文发布或业务继续。
@@ -300,7 +300,7 @@ python tests/cse-hardened/image_recheck_test.py --ndk <ndk> --clang <clang> `
 另核对 102/103 无参构造器、真实 IR codegen、封装和 strip。设备模式检查缺失上下文、原描述符
 五字段、cache、诱饵、RX/权限与外库 anchor，及两个独立 SO 正常并存/外库 RWX 不误杀、
 checkpoint 线程与另一个 SO 构造器回调的并发加载。
-OnePlus 7 / GM1901 / API 37 / arm64-v8a / 4 KiB 的独立 SO 专项已实测 20 例，结果位于
+Android API 37 / ARM64 测试设备 / arm64-v8a / 4 KiB 的独立 SO 专项已实测 20 例，结果位于
 `work/m4-image-p31/device-reviewfix-final/results.json`：O0/O2 与 strip 后加载、缺失上下文拒绝、
 10 项暖态 RX/权限/cache/诱饵/描述符篡改、异库 anchor、多 SO 并存、外库 RWX 不误杀，以及
 checkpoint 线程与另一个 SO 构造器回调的并发加载均按实际退出码通过。只使用独立临时目录，

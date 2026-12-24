@@ -125,7 +125,7 @@ Transforms/Obfuscation/
 - **`main`**：保持旧行为，只在定义了 `main` 时注入；无 `main` 或只有声明时，每个请求的开关输出含模块标识、`skipped`、`no defined main`、`TU scope` 的 warning，检测不注入。
 - **适用场景**：`auto`（默认）同时覆盖可执行文件与 `.so`；需要加载期最小副作用时用 `main`；需要固定注入时机（与 CSE 优先级绑定）时用 `ctor`；JNI 库希望检测挂在 `JNI_OnLoad` 时用 `jni`。
 - **加载期副作用**：`-irobf-bandump` 的进程级 `prctl(PR_SET_DUMPABLE,0)` 由 `-irobf-bandump-scope=` 控制，默认 `call` 时不在 ctor 路径直接调用（ctor 内只保留 `mlockall`/`setrlimit` 这类进程内低副作用操作）；`-irobf-hidemaps` 在 App 沙箱内写 `/data/local/tmp` 与 `mount --bind` 失败改为静默，不 abort/exit、不阻塞后续检测。
-- **已知限制**：idadetect 已在 OnePlus GM1901 / API 37 / arm64-v8a 完成正常加载、kill/fallback 和加载顺序验证，见 [测试报告](../tests/main-entry/README.md)。其他六种检测未完成真机误报验收；BanDump 的 `call` 模式仅在 main/JNI 入口调用 prctl，无 main/JNI 的 ctor 路径不会自动补入首次业务调用。`mlockall`/`setrlimit` 仍有进程级副作用。
+- **已知限制**：idadetect 已在 Android API 37 / ARM64 测试设备 / arm64-v8a 完成正常加载、kill/fallback 和加载顺序验证，见 [测试报告](../tests/main-entry/README.md)。其他六种检测未完成真机误报验收；BanDump 的 `call` 模式仅在 main/JNI 入口调用 prctl，无 main/JNI 的 ctor 路径不会自动补入首次业务调用。`mlockall`/`setrlimit` 仍有进程级副作用。
 
 `-irobf-main-entry-strict` 只在 `-irobf-detect-entry=main` 下生效：当前 TU 请求这七种检测但没有定义
 `main` 时编译失败。`auto`/`ctor`/`jni` 下无 `main` 是正常情况，不 fatal。它只约束当前 TU：

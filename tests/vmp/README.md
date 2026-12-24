@@ -338,7 +338,7 @@ python -B tests/vmp/eligibility.py --clang "$CLANG" --ndk "$NDK" --serial "$SERI
 `--serial` 运行 ARM64 设备上的独立 C oracle；省略时仅做主机编译/IR/链接检查。CI build 模式已接入此测试且不传
 `--serial`；本地手动设备运行独立记录。
 
-2026-11-29 的 LLVM 20/21 最终候选各通过 28 项拒绝、9 种合法 IR 的 VMP bytecode 检查，并在 GM1901 上运行固定数组与
+2026-11-29 的 LLVM 20/21 最终候选各通过 28 项拒绝、9 种合法 IR 的 VMP bytecode 检查，并在 Android API 37 / ARM64 测试设备上运行固定数组与
 普通内存访问的独立 C oracle；LLVM 21 另通过逐例 strict 诊断与合法 receipt 检查。两版 callframes 六模式和 memoryops
 设备验证、LLVM 21 fusion 的 post/对象/设备 oracle 均通过。记录在 `work/p46-vmp-eligibility/` 的对应 `*-final.json/.log`，
 测试布局和设备限制见 [p32 记录](../../docs/P32_CANDIDATE.md#待验项与限制)。
@@ -348,8 +348,8 @@ roundtrip 两版各 12 组合（concurrent 四模式、global O0/O2 各四模式
 保留普通全局/TLS 引用，不代表这两个函数的完全优化 O2 覆盖；原 volatile fixture 两版均被拒绝（exit 1）。命令为：
 
 ```bash
-bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk20 windows-x86_64 192.168.43.102:5555
-bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk21 windows-x86_64 192.168.43.102:5555
+bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk20 windows-x86_64 <SERIAL>
+bash tests/vmp/roundtrip.sh work/p46-vmp-eligibility/candidate-ndk21 windows-x86_64 <SERIAL>
 ```
 
 正式证据为 `work/p46-vmp-eligibility/roundtrip20-verified.json`、`roundtrip21-verified.json` 及同名 `.log`；

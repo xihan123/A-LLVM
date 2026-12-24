@@ -391,7 +391,7 @@ class RunnerTests(unittest.TestCase):
             identity = next((name for name, command in lifetime.DEVICE_COMMANDS.items() if body == command), None)
             if identity:
                 label = 'device-' + identity
-                stdout = {'model': b'GM1901\n', 'sdk': b'37\n', 'pageSize': b'4096\n', 'arch': b'aarch64\n'}[identity]
+                stdout = {'model': b'TestDevice\n', 'sdk': b'37\n', 'pageSize': b'4096\n', 'arch': b'aarch64\n'}[identity]
             elif argv[5] == 'push':
                 label = self.optimization + '-push'
             elif body[0] == 'mkdir':
@@ -430,7 +430,7 @@ class RunnerTests(unittest.TestCase):
     def test_both_optimizations_identity_logs_cleanup_and_revalidation(self):
         report = lifetime.execute(self.args)
         self.assertEqual(lifetime.verify_results(self.args.output), report)
-        self.assertEqual(report['device'], {'model': 'GM1901', 'sdk': 37, 'pageSize': 4096, 'arch': 'aarch64'})
+        self.assertEqual(report['device'], {'model': 'TestDevice', 'sdk': 37, 'pageSize': 4096, 'arch': 'aarch64'})
         self.assertEqual([run['optimization'] for run in report['runs']], ['O0', 'O2'])
         self.assertEqual(len(report['commands']), 15)
         self.assertEqual([label for label, _ in self.calls[-2:]], ['cleanup-files', 'cleanup-directory'])

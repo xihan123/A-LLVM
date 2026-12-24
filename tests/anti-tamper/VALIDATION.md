@@ -9,7 +9,7 @@
 - LLVM 20：`f142f8afe21bceb00fb495468aa0b5043e98c419`；LLVM 21：NDK r30 Base revision `2d287f51eff2a5fbf84458a33f7fb2493cf67965`。两套 registration.patch 均在对应提交的原始文件上通过 `git apply --check`。
 - Android 编链使用 NDK `30.0.16248370` 的 sysroot/runtime；LLVM 20 是兼容性测试构建，未另外装配 LLVM 20 NDK 发行包。
 - `vm.h` 使用 NDK Clang 19 经 `gen_vm_bitcode.sh` 重生成，以保证 LLVM 20/21 均能读取。
-- 设备：OnePlus 7 / GM1901 / arm64，ADB `192.168.43.102:5555`。
+- 设备：Android ARM64 测试设备，ADB `<SERIAL>`。
 
 ## 已通过
 
@@ -33,7 +33,7 @@
 
 - dev 合并后重编的 SO 大小：969,544 字节。
 - SHA-256：`750547e4cb2845057676ae8e243ccc85ecb37a86a4db8afb9c95b8b07348634d`。
-- 导出保持 JNI/NativeGuard/native_init；CSE helper 未公开导出，固定校验失败字符串已移除。
+- 导出保持 JNI 与既有 native 入口；CSE helper 未公开导出，固定校验失败字符串已移除。
 
 合入 dev 后使用缓存 LLVM 库再次重链接 LLVM 20/21，更新本机 LLVM 21，并在新的 native 构建目录重新编译。新产物通过完整 CSE 记录认证、源码与编译器来源核对、Debug APK 签名证书核对、SO 一致性及 ZIP/ELF 16 KiB 对齐检查。上文设备回归针对合入前的同源码构建；合入后的随机化产物未重复执行设备回归。
 

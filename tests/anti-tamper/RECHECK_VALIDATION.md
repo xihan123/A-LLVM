@@ -13,7 +13,7 @@
 
 ## 环境和编译器
 
-Windows x86_64、MSVC 14.51、Python 3.14；OnePlus 7 GM1901、Android API 37、arm64、4 KiB 页。
+Windows x86_64、MSVC 14.51、Python 3.14；Android API 37 / ARM64 / 4 KiB 页测试设备。
 两套 Clang 均在精确基线上通过 registration.patch 检查、增量构建 clang/clang-resource-headers。
 交叉验证使用 NDK `30.0.16248370` 的 sysroot、资源和 lld；LLVM 20 未重新组装官方 r29 整包。
 用于旧脚本的临时 NDK 位于忽略的 `work/` 目录，系统 SDK 保持原样。

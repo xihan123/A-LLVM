@@ -53,14 +53,14 @@ python -B tests/main-entry/test_scope.py --clang build/bin/clang.exe --work-dir 
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
 python -B tests/main-entry/device_check.py `
   --clang build/bin/clang.exe `
-  --ndk F:/Android/Sdk/ndk/30.0.16248370 `
-  --adb F:/Android/Sdk/platform-tools/adb.exe `
-  --serial 192.168.43.102:5555
+  --ndk <ANDROID_SDK>/ndk/30.0.16248370 `
+  --adb <ANDROID_SDK>/platform-tools/adb.exe `
+  --serial <SERIAL>
 ```
 
 脚本输出保存在 `tests/main-entry/out/final/`，包括每条编译、链接、adb 命令和 `report.json`。加载顺序由链接后 arm64 ELF 的 `.init_array` 解析和设备输出共同检查：`fixture_pre_ctor`（优先级 103）验证 libc 已可用，`ndkp_detect_ctor`（104）执行检测，`application_ctor`（105）再运行，业务调用最后发生。loader 的 `dlopen` 前后使用 `CLOCK_MONOTONIC` 记录时间。
 
-设备记录：OnePlus GM1901（OnePlus 7），Android 17 / API 37，`arm64-v8a`，user/release-keys，SELinux Enforcing。NDK 为 r30 `30.0.16248370`；clang SHA256 为 `3314257f79affbacde1ed8642a0ff3a7c8cba78e1b1ebce269bd63d69ab60c1e`。
+设备记录：Android 17 / API 37 / ARM64 测试设备，`arm64-v8a`，user/release-keys，SELinux Enforcing。NDK 为 r30 `30.0.16248370`；clang SHA256 为 `3314257f79affbacde1ed8642a0ff3a7c8cba78e1b1ebce269bd63d69ab60c1e`。
 
 结果：
 
@@ -84,7 +84,7 @@ RESULT child=19543 signal=9 exit=-1 timeout=0
 新增 `device_minimal.c`，仅保留 103/105 两个 ctor、一个导出业务函数和可选 main；沿用未启用检测的 loader。完整复跑命令：
 
 ```powershell
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/demo-final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/demo-final
 ```
 
 本轮重新编译并链接全部 fixture，复用了同一 SHA256 的 LLVM 21 Clang；脚本退出 1。原始命令、a/b/c/d 输出、三轮 120 个计时样本和给 Lead 的候选 diff 已保存到 [DEVICE-RESULTS.md](DEVICE-RESULTS.md)，不依赖被忽略的 out/ 才能查看证据。
@@ -117,7 +117,7 @@ MIN_MAIN pid=20427
 - 本节的 device_check.py 会运行 main 的 idadetect 变体；上文“只运行安全无 main fixture”的限制仅描述 check.py 的设备分支。
 - 时间是从 dlopen 开始到 105 应用 ctor 入口，覆盖 detector 104 的保守上界，不能当作 detector 精确入口或执行耗时。两次失败的 103→105 窗口均小于 5 ms，上界还含加载与前置探针；调度和各阶段耗时根因未隔离，性能验收仍未通过。
 - 最终一轮 demo-final 的范围为 library debug 2.808–4.456 ms、library release 2.556–3.542 ms、JNI debug 3.014–4.349 ms、JNI release 2.884–4.997 ms；只代表本轮各 10 次样本。
-- getprop 报告 GM1901 / Android 17 / API 37 / arm64-v8a，fingerprint 仍包含 Android 12；记录原值，未独立核实系统版本。SELinux 再次确认为 Enforcing。
+- getprop 报告 Android 17 / API 37 / ARM64 测试设备 / arm64-v8a，fingerprint 仍包含 Android 12；记录原值，未独立核实系统版本。SELinux 再次确认为 Enforcing。
 - 原样生成的 IR 读回编译仍失败：Cannot allocate unsized type（opaque pthread_t alloca），由 DetectUtils.cpp owner 修复。直接从 C 编译并链接的 ELF 已做真机测试，两者不能混为 IR 验证通过。
 - 未做真实 JVM / APK、加载后才附加、多线程 dlopen、热卸载和 kill 失败后的 fallback 路径；LLVM 20 未编译验证，其他 ABI 未做真机验证。未启用 rootdetect。
 
@@ -128,8 +128,8 @@ MIN_MAIN pid=20427
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 30 --out tests/main-entry/out/phases-fallback
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 1 --out tests/main-entry/out/loader-check
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 30 --out tests/main-entry/out/phases-fallback
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 1 --out tests/main-entry/out/loader-check
 ```
 
 5 项单测通过。phases-fallback 的 120 个分段样本全部满足 PID、样本数和分段求和一致性检查，仍有 2 个到 105 入口的上界超预算（5.272188 ms 与 5.000833 ms）。对应检测窗口为 4.700313 ms 与 4.405417 ms，加载/探针为 0.571875 ms 与 0.595416 ms。因此本轮不能声称 detector 自身超过 5 ms，也不能把到 105 入口的预算判通过。
@@ -154,7 +154,7 @@ python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 10 --out tests/main-entry/out/pass-fix-device
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 10 --out tests/main-entry/out/pass-fix-device
 ```
 
 ```text
@@ -168,7 +168,7 @@ f-ir-roundtrip: 通过（8/8受保护变体）
 device_check.py exit=0；设备文件和目录清理exit=0
 ```
 
-同一 OnePlus GM1901 / OnePlus 7，getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；NDK r30 30.0.16248370。测试使用目录内的隔离候选 NDK，sysroot/运行库保持官方内容；未开启 rootdetect。到105入口的计时范围：
+同一 Android 17 / API 37 / ARM64 测试设备，getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；NDK r30 30.0.16248370。测试使用目录内的隔离候选 NDK，sysroot/运行库保持官方内容；未开启 rootdetect。到105入口的计时范围：
 
 | 变体 | 样本数 | 最小—最大（ms） |
 | --- | ---: | ---: |
@@ -197,7 +197,7 @@ device_check.py exit=0；设备文件和目录清理exit=0
 
 ## 当前提交前复核（2026-12-01）
 
-针对间接化 scope 和入口策略的复核修复后，使用当前构建树 Clang（SHA256 `f1931623b2cc49f5671e38af674f8d099e02698a1ca5493ceba28c0653fb5e63`）重跑：`python -B tests/main-entry/test_scope.py --clang build/bin/clang.exe --work-dir tests/main-entry/out/review-current/scope`、`python -B tests/main-entry/check.py --clang tests/main-entry/out/pass-fix-ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --work-dir tests/main-entry/out/review-current/main-check`，分别为 3/3 与历史 main-only 检查通过。设备复验继续使用 OnePlus GM1901 / API 37 / arm64-v8a、NDK r30，未启用 `-irobf-rootdetect`；当前提交前矩阵的 a/b/c/d/e/f 均通过，原始报告在 `out/review-current/device/report.json`。`scope=all` 的真机语义和 LLVM 20 编译仍未验证。
+针对间接化 scope 和入口策略的复核修复后，使用当前构建树 Clang（SHA256 `f1931623b2cc49f5671e38af674f8d099e02698a1ca5493ceba28c0653fb5e63`）重跑：`python -B tests/main-entry/test_scope.py --clang build/bin/clang.exe --work-dir tests/main-entry/out/review-current/scope`、`python -B tests/main-entry/check.py --clang tests/main-entry/out/pass-fix-ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --work-dir tests/main-entry/out/review-current/main-check`，分别为 3/3 与历史 main-only 检查通过。设备复验继续使用 Android API 37 / ARM64 测试设备 / arm64-v8a、NDK r30，未启用 `-irobf-rootdetect`；当前提交前矩阵的 a/b/c/d/e/f 均通过，原始报告在 `out/review-current/device/report.json`。`scope=all` 的真机语义和 LLVM 20 编译仍未验证。
 
 ### 未完成 / 已知限制
 
@@ -213,12 +213,12 @@ device_check.py exit=0；设备文件和目录清理exit=0
 python -B -m unittest discover -s tests/main-entry -p 'test_*.py' -v
 python -B -m unittest discover -s tests/redteam -p 'test_*.py' -v
 python -B tests/main-entry/test_scope.py --clang build/bin/clang.exe --work-dir tests/main-entry/out/scope-final2
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/current-final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/current-final
 ```
 
 结果为：main-entry 单测 8/8、redteam 单测 32/32、scope 编译回归 3/3；设备脚本 exit=0，a 正常加载与业务调用、b ptrace tracer 下自杀、c `.init_array` 顺序、d 5 ms 上界、e `exit_group(127)` fallback、f IR roundtrip 均通过。三类 fixture 均用 `build/bin/clang.exe` 编译 arm64-v8a，使用 NDK r30 `ld.lld` 链接；未启用 `-irobf-rootdetect`。
 
-设备为 OnePlus GM1901（OnePlus 7），Android API 37，ABI arm64-v8a，SELinux Enforcing。`getprop` 的 fingerprint 原值仍包含 Android 12，未独立解释这一属性差异。10 次样本的 `dlopen` 到 104/105 ctor 上界范围为：library-debug 2.213542–2.966198 ms、library-release 1.909948–2.723437 ms、JNI-debug 2.137084–2.588490 ms、JNI-release 1.932084–2.662916 ms；每个样本均不超过 5 ms。完整命令、设备输出和原始样本见 `out/current-final/report.json`（该目录按测试规则忽略）。
+设备为 Android API 37 / ARM64 测试设备，ABI arm64-v8a，SELinux Enforcing。`getprop` 的 fingerprint 原值仍包含 Android 12，未独立解释这一属性差异。10 次样本的 `dlopen` 到 104/105 ctor 上界范围为：library-debug 2.213542–2.966198 ms、library-release 1.909948–2.723437 ms、JNI-debug 2.137084–2.588490 ms、JNI-release 1.932084–2.662916 ms；每个样本均不超过 5 ms。完整命令、设备输出和原始样本见 `out/current-final/report.json`（该目录按测试规则忽略）。
 
 ### 未完成 / 已知限制
 

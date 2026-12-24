@@ -2,9 +2,9 @@
 
 本文件保存实际执行的命令与输出摘录。完整日志分别位于 `out/final/`、`out/continued/`、`out/demo-final/`（被忽略）；重新运行脚本会生成新 PID 和新的远端临时目录。以下 adb 命令中的远端目录已经由脚本清理，复跑应从完整入口命令开始。所有产物本次都重新编译、链接；继续阶段未重建 Clang，验证对象固定为下述二进制。
 
-- 机型：OnePlus GM1901（OnePlus 7）；设备 serial：`192.168.43.102:5555`。
+- 机型：Android API 37 / ARM64 测试设备；设备 serial：`<SERIAL>`。
 - `getprop`：Android 17 / API 37 / arm64-v8a；SELinux Enforcing。
-- build fingerprint：`OnePlus/OnePlus7/OnePlus7:12/SKQ1.211113.001/P.202303230244:user/release-keys`。fingerprint 含 Android 12，和 release/API 属性不一致；本报告记录原值，未独立核实系统版本。
+- build fingerprint：原始设备 fingerprint 含 Android 12，和 release/API 属性不一致；本报告保留该属性差异，未独立核实系统版本。
 - NDK r30：`30.0.16248370`，使用其 sysroot、resource headers 和 `ld.lld.exe`。
 - 编译器：`build/bin/clang.exe`，LLVM 21.0.0git；SHA256：`3314257f79affbacde1ed8642a0ff3a7c8cba78e1b1ebce269bd63d69ab60c1e`。三轮 hash 相同。
 - 检测只启用 `-irobf-idadetect`，debug 额外启用 `-irobf-debug`；未启用 rootdetect。
@@ -13,7 +13,7 @@
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/main-entry/out/demo-final
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/main-entry/out/demo-final
 ```
 
 ```text
@@ -37,7 +37,7 @@ d-budget: 通过（仅 demo-final 这一轮）
 ### observer-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_observer.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\observer.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\device_observer.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\observer.o'
 ```
 
 ```text
@@ -47,7 +47,7 @@ exit=0
 ### loader-build
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_loader.c' '-ldl' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\entry-loader'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '<REPO_ROOT>\tests\main-entry\device_loader.c' '-ldl' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\entry-loader'
 ```
 
 ```text
@@ -57,7 +57,7 @@ exit=0
 ### library-debug-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_fixture.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\library-debug.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' '<REPO_ROOT>\tests\main-entry\device_fixture.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\library-debug.o'
 ```
 
 ```text
@@ -70,7 +70,7 @@ exit=0
 ### library-debug-link
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\library-debug.o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\observer.o' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\library-debug.so'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' '<REPO_ROOT>\tests\main-entry\out\demo-final\library-debug.o' '<REPO_ROOT>\tests\main-entry\out\demo-final\observer.o' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\library-debug.so'
 ```
 
 ```text
@@ -80,7 +80,7 @@ exit=0
 ### jni-debug-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DFIXTURE_JNI' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_fixture.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\jni-debug.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DFIXTURE_JNI' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' '<REPO_ROOT>\tests\main-entry\device_fixture.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\jni-debug.o'
 ```
 
 ```text
@@ -93,7 +93,7 @@ exit=0
 ### jni-debug-link
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\jni-debug.o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\observer.o' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\jni-debug.so'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' '<REPO_ROOT>\tests\main-entry\out\demo-final\jni-debug.o' '<REPO_ROOT>\tests\main-entry\out\demo-final\observer.o' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\jni-debug.so'
 ```
 
 ```text
@@ -103,7 +103,7 @@ exit=0
 ### main-debug-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DFIXTURE_MAIN' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_fixture.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\main-debug.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DFIXTURE_MAIN' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' '<REPO_ROOT>\tests\main-entry\device_fixture.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\main-debug.o'
 ```
 
 ```text
@@ -116,7 +116,7 @@ exit=0
 ### main-debug-link
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\main-debug.o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\observer.o' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\main-debug'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '<REPO_ROOT>\tests\main-entry\out\demo-final\main-debug.o' '<REPO_ROOT>\tests\main-entry\out\demo-final\observer.o' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\main-debug'
 ```
 
 ```text
@@ -126,7 +126,7 @@ exit=0
 ### minimal-library-debug-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_minimal.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-library-debug.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' '<REPO_ROOT>\tests\main-entry\device_minimal.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-library-debug.o'
 ```
 
 ```text
@@ -139,7 +139,7 @@ exit=0
 ### minimal-library-debug-link
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-library-debug.o' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-library-debug.so'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '-shared' '-Wl,--no-undefined' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-library-debug.o' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-library-debug.so'
 ```
 
 ```text
@@ -149,7 +149,7 @@ exit=0
 ### minimal-main-debug-object
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DMINIMAL_MAIN' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\device_minimal.c' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-main-debug.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-DMINIMAL_MAIN' '-mllvm' '-irobf-idadetect' '-mllvm' '-irobf-detect-entry=auto' '-mllvm' '-irobf-debug' '-c' '<REPO_ROOT>\tests\main-entry\device_minimal.c' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-main-debug.o'
 ```
 
 ```text
@@ -162,7 +162,7 @@ exit=0
 ### minimal-main-debug-link
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-main-debug.o' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\minimal-main-debug'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '--ld-path=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\bin\ld.lld.exe' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-main-debug.o' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\minimal-main-debug'
 ```
 
 ```text
@@ -176,7 +176,7 @@ exit=0
 ### library-plain-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-plain.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-plain.so 0 1'
 ```
 
 ```text
@@ -190,7 +190,7 @@ RESULT child=20143 signal=0 exit=0 timeout=0
 ### jni-plain-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-plain.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-plain.so 1 1'
 ```
 
 ```text
@@ -205,7 +205,7 @@ RESULT child=20255 signal=0 exit=0 timeout=0
 ### library-debug-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-debug.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-debug.so 0 1'
 ```
 
 ```text
@@ -220,7 +220,7 @@ RESULT child=20149 signal=0 exit=0 timeout=0
 ### main-debug-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-debug 0 0'
 ```
 
 ```text
@@ -238,7 +238,7 @@ loader 的子进程在 dlopen/exec 之前 `PTRACE_TRACEME` 并停止，父进程
 ### library-debug-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-debug.so 0 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-debug.so 0 1 trace'
 ```
 
 ```text
@@ -255,7 +255,7 @@ Protection v1.2.0
 ### library-release-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-release.so 0 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/library-release.so 0 1 trace'
 ```
 
 ```text
@@ -268,7 +268,7 @@ RESULT child=20252 signal=9 exit=-1 timeout=0
 ### jni-debug-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-debug.so 1 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-debug.so 1 1 trace'
 ```
 
 ```text
@@ -285,7 +285,7 @@ Protection v1.2.0
 ### jni-release-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-release.so 1 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/jni-release.so 1 1 trace'
 ```
 
 ```text
@@ -298,7 +298,7 @@ RESULT child=20364 signal=9 exit=-1 timeout=0
 ### main-debug-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-debug 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-debug 0 0 trace'
 ```
 
 ```text
@@ -316,7 +316,7 @@ Protection v1.2.0
 ### main-release-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-release 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-release 0 0 trace'
 ```
 
 ```text
@@ -330,7 +330,7 @@ RESULT child=20386 signal=9 exit=-1 timeout=0
 ### main-ctor-debug-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-ctor-debug 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-ctor-debug 0 0 trace'
 ```
 
 ```text
@@ -347,7 +347,7 @@ Protection v1.2.0
 ### main-ctor-release-traced
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-ctor-release 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/main-ctor-release 0 0 trace'
 ```
 
 ```text
@@ -403,7 +403,7 @@ python -B -c "import json; from pathlib import Path; names=('final', 'continued'
 ### library-release-timing-4 (final)
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/entry-loader load /data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/library-release.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/entry-loader load /data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/library-release.so 0 1'
 ```
 
 ```text
@@ -418,7 +418,7 @@ RESULT child=19566 signal=0 exit=0 timeout=0
 ### jni-release-timing-6 (final)
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/entry-loader load /data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/jni-release.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/entry-loader load /data/local/tmp/ndkp-entry-947fe7371c564853a0b12604c0fff171/jni-release.so 1 1'
 ```
 
 ```text
@@ -457,7 +457,7 @@ demo-final jni-release: 2958125, 2883750, 2969479, 3134167, 4996771, 3206823, 33
 ### minimal-library-plain-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-plain.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-plain.so 0 0'
 ```
 
 ```text
@@ -472,7 +472,7 @@ RESULT child=20411 signal=0 exit=0 timeout=0
 ### minimal-library-debug-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-debug.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-debug.so 0 0'
 ```
 
 ```text
@@ -488,7 +488,7 @@ RESULT child=20414 signal=0 exit=0 timeout=0
 ### minimal-library-release-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-release.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader load /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-library-release.so 0 0'
 ```
 
 ```text
@@ -504,7 +504,7 @@ RESULT child=20419 signal=0 exit=0 timeout=0
 ### minimal-main-plain-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-plain 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-plain 0 0'
 ```
 
 ```text
@@ -518,7 +518,7 @@ RESULT child=20424 signal=0 exit=0 timeout=0
 ### minimal-main-debug-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-debug 0 0'
 ```
 
 ```text
@@ -533,7 +533,7 @@ RESULT child=20427 signal=0 exit=0 timeout=0
 ### minimal-main-release-normal
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-release 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/entry-loader exec /data/local/tmp/ndkp-entry-3e8af7b918ab4d04954136dfd37d51f6/minimal-main-release 0 0'
 ```
 
 ```text
@@ -566,7 +566,7 @@ RESULT child=20432 signal=0 exit=0 timeout=0
 另外，原样生成的 LLVM IR 读回编译失败，独立诊断证据如下（不影响 C 直接编译生成的已测试 ELF，但不算 IR 验证通过）：
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Android\Sdk\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\library-debug.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\demo-final\ir-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<ANDROID_SDK>\ndk\30.0.16248370\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\demo-final\library-debug.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\demo-final\ir-roundtrip.o'
 ```
 
 ```text
@@ -592,14 +592,14 @@ error: invalid LLVM IR input: Cannot allocate unsized type
 
 ## 分段计时与 kill fallback 补充（2026-12-01）
 
-本节更新前述“fallback 未验证”和“阶段尚未分离”的边界；之前的历史结果原样保留。仍只修改测试，未修改 pass 或重建 Clang。SHA256 仍为 `3314257f79affbacde1ed8642a0ff3a7c8cba78e1b1ebce269bd63d69ab60c1e`。机型 GM1901 / OnePlus 7；getprop 为 Android 17 / API 37 / arm64-v8a，系统版本属性与 fingerprint 的不一致仍未核实。所有产物重新从 C 编译，NDK r30 lld 链接，无 rootdetect。
+本节更新前述“fallback 未验证”和“阶段尚未分离”的边界；之前的历史结果原样保留。仍只修改测试，未修改 pass 或重建 Clang。SHA256 仍为 `3314257f79affbacde1ed8642a0ff3a7c8cba78e1b1ebce269bd63d69ab60c1e`。机型 Android API 37 / ARM64 测试设备；getprop 为 Android 17 / API 37 / arm64-v8a，系统版本属性与 fingerprint 的不一致仍未核实。所有产物重新从 C 编译，NDK r30 lld 链接，无 rootdetect。
 
 实际入口命令：
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 30 --out tests/main-entry/out/phases-fallback
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk F:/Android/Sdk/ndk/30.0.16248370 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 1 --out tests/main-entry/out/loader-check
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 30 --out tests/main-entry/out/phases-fallback
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk <ANDROID_SDK>/ndk/30.0.16248370 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 1 --out tests/main-entry/out/loader-check
 ```
 
 ```text
@@ -616,7 +616,7 @@ loader-check: a 未通过 / b 通过 / c 通过 / d 通过（仅四个功能复�
 103 ctor 保存原始 PID，105 ctor 打印当前 PID、PPID、原始 PID。`.so` 的两个后置 ctor 共享同一个 origin，新增进程的 PPID 等于 origin，证明 fork 发生在前置与后置 ctor 之间；main 默认策略仍重复业务。
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-debug.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-debug.so 0 1'
 ```
 
 ```text
@@ -632,7 +632,7 @@ RESULT child=21233 signal=0 exit=0 timeout=0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-debug 0 0'
 ```
 
 ```text
@@ -660,7 +660,7 @@ RESULT child=21289 signal=0 exit=0 timeout=0
 本轮额外 120 个无外部 tracer 的样本有 2 个超过到 105 入口的 5 ms 上界。两次均由小于 5 ms 的检测窗口加加载/探针共同组成；不能只归因于 detector 自身。原始命令与输出：
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/entry-loader load /data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/library-debug.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/entry-loader load /data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/library-debug.so 0 1'
 ```
 
 ```text
@@ -676,7 +676,7 @@ RESULT child=20607 signal=0 exit=0 timeout=0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/entry-loader load /data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/jni-release.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/entry-loader load /data/local/tmp/ndkp-entry-87c9be66189943d18e8f2bd06f8495aa/jni-release.so 1 1'
 ```
 
 ```text
@@ -840,7 +840,7 @@ jni-release,29,613646,33802,2678855,353697,3680000,3326303
 debug 每次均有报告，release 每次均无报告；main auto 策略在 main 中检测，因此应用 ctor 先运行；其余 ctor 策略在检测触发后未执行应用 ctor。所有 fallback 中均未执行业务。以下是全部八个最终命令与输出：
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-debug.so 0 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-debug.so 0 1 trace-fallback'
 ```
 
 ```text
@@ -857,7 +857,7 @@ Protection v1.2.0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-release.so 0 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/library-release.so 0 1 trace-fallback'
 ```
 
 ```text
@@ -870,7 +870,7 @@ RESULT child=21252 signal=0 exit=127 timeout=0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/jni-debug.so 1 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/jni-debug.so 1 1 trace-fallback'
 ```
 
 ```text
@@ -887,7 +887,7 @@ Protection v1.2.0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/jni-release.so 1 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader load /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/jni-release.so 1 1 trace-fallback'
 ```
 
 ```text
@@ -900,7 +900,7 @@ RESULT child=21280 signal=0 exit=127 timeout=0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-debug 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-debug 0 0 trace-fallback'
 ```
 
 ```text
@@ -919,7 +919,7 @@ Protection v1.2.0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-release 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-release 0 0 trace-fallback'
 ```
 
 ```text
@@ -934,7 +934,7 @@ RESULT child=21308 signal=0 exit=127 timeout=0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-ctor-debug 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-ctor-debug 0 0 trace-fallback'
 ```
 
 ```text
@@ -951,7 +951,7 @@ Protection v1.2.0
 ```
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-ctor-release 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/entry-loader exec /data/local/tmp/ndkp-entry-493d3fc805794830a633c875e4771da5/main-ctor-release 0 0 trace-fallback'
 ```
 
 ```text
@@ -976,12 +976,12 @@ RESULT child=21336 signal=0 exit=127 timeout=0
 
 本节对应新版 Clang SHA256 `d06e4c019212617eb8477da948b504cc9e684e0edc9fb3467aa885305cb42077`。旧版本失败记录保留，不能用于描述修复后的结果。开发代理删除 fork 自附加 helper 及唯一调用，保留端口与 TracerPid 启动检查；同步修复通用 pthread helper 的目标字长存储和线程返回类型。主动自附加/持续 tracer 监控停用，启动后附加不再由旧机制阻止或报告。
 
-设备为 OnePlus GM1901 / OnePlus 7；getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；fingerprint 仍含 Android 12，系统版本未独立核实。NDK r30 30.0.16248370。未启用 rootdetect。候选 NDK 位于 out/pass-fix-ndk，仅在测试目录安装新版 Clang，sysroot、lib、build 仍来自官方 NDK。
+设备为 Android API 37 / ARM64 测试设备；getprop Android 17 / API 37 / arm64-v8a，SELinux Enforcing；fingerprint 仍含 Android 12，系统版本未独立核实。NDK r30 30.0.16248370。未启用 rootdetect。候选 NDK 位于 out/pass-fix-ndk，仅在测试目录安装新版 Clang，sysroot、lib、build 仍来自官方 NDK。
 
 ### 构建与三处同步
 
 ```text
-[Build] log=F:\Project\android\LLVM-Patch\tests\main-entry\out\idadetect-pass-fix-build-20261201-142701.log
+[Build] log=<REPO_ROOT>\tests\main-entry\out\idadetect-pass-fix-build-20261201-142701.log
 [Build] waiting for /tmp/ndkp-build.lock
 [Build] lock acquired; timeout 900s ninja -C build clang
 [1/4] Building CXX object lib\Transforms\Obfuscation\CMakeFiles\obj.Obfuscation.dir\IdaDetect.cpp.obj
@@ -998,7 +998,7 @@ RESULT child=21336 signal=0 exit=127 timeout=0
 
 ```powershell
 python -B -m unittest discover -s tests/main-entry -p test_device_check.py -v
-python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --samples 10 --out tests/main-entry/out/pass-fix-device
+python -B tests/main-entry/device_check.py --clang build/bin/clang.exe --ndk tests/main-entry/out/pass-fix-ndk --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --samples 10 --out tests/main-entry/out/pass-fix-device
 ```
 
 ```text
@@ -1021,7 +1021,7 @@ device-clean-directory: exit=0
 **library-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-plain.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-plain.so 0 1'
 ```
 
 ```text
@@ -1037,7 +1037,7 @@ RESULT child=21446 signal=0 exit=0 timeout=0
 **library-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1'
 ```
 
 ```text
@@ -1053,7 +1053,7 @@ RESULT child=21452 signal=0 exit=0 timeout=0
 **library-debug-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1 trace'
 ```
 
 ```text
@@ -1070,7 +1070,7 @@ Protection v1.2.0
 **library-debug-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-debug.so 0 1 trace-fallback'
 ```
 
 ```text
@@ -1089,7 +1089,7 @@ Protection v1.2.0
 **library-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1'
 ```
 
 ```text
@@ -1105,7 +1105,7 @@ RESULT child=21488 signal=0 exit=0 timeout=0
 **library-release-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1 trace'
 ```
 
 ```text
@@ -1118,7 +1118,7 @@ RESULT child=21518 signal=9 exit=-1 timeout=0
 **library-release-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/library-release.so 0 1 trace-fallback'
 ```
 
 ```text
@@ -1133,7 +1133,7 @@ RESULT child=21521 signal=0 exit=127 timeout=0
 **jni-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-plain.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-plain.so 1 1'
 ```
 
 ```text
@@ -1150,7 +1150,7 @@ RESULT child=21524 signal=0 exit=0 timeout=0
 **jni-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1'
 ```
 
 ```text
@@ -1167,7 +1167,7 @@ RESULT child=21530 signal=0 exit=0 timeout=0
 **jni-debug-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1 trace'
 ```
 
 ```text
@@ -1184,7 +1184,7 @@ Protection v1.2.0
 **jni-debug-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-debug.so 1 1 trace-fallback'
 ```
 
 ```text
@@ -1203,7 +1203,7 @@ Protection v1.2.0
 **jni-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1'
 ```
 
 ```text
@@ -1220,7 +1220,7 @@ RESULT child=21566 signal=0 exit=0 timeout=0
 **jni-release-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1 trace'
 ```
 
 ```text
@@ -1233,7 +1233,7 @@ RESULT child=21596 signal=9 exit=-1 timeout=0
 **jni-release-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/jni-release.so 1 1 trace-fallback'
 ```
 
 ```text
@@ -1248,7 +1248,7 @@ RESULT child=21599 signal=0 exit=127 timeout=0
 **main-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-plain 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-plain 0 0'
 ```
 
 ```text
@@ -1262,7 +1262,7 @@ RESULT child=21602 signal=0 exit=0 timeout=0
 **main-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0'
 ```
 
 ```text
@@ -1276,7 +1276,7 @@ RESULT child=21608 signal=0 exit=0 timeout=0
 **main-debug-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0 trace'
 ```
 
 ```text
@@ -1295,7 +1295,7 @@ Protection v1.2.0
 **main-debug-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-debug 0 0 trace-fallback'
 ```
 
 ```text
@@ -1316,7 +1316,7 @@ Protection v1.2.0
 **main-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0'
 ```
 
 ```text
@@ -1330,7 +1330,7 @@ RESULT child=21617 signal=0 exit=0 timeout=0
 **main-release-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0 trace'
 ```
 
 ```text
@@ -1345,7 +1345,7 @@ RESULT child=21620 signal=9 exit=-1 timeout=0
 **main-release-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-release 0 0 trace-fallback'
 ```
 
 ```text
@@ -1362,7 +1362,7 @@ RESULT child=21624 signal=0 exit=127 timeout=0
 **main-ctor-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-plain 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-plain 0 0'
 ```
 
 ```text
@@ -1376,7 +1376,7 @@ RESULT child=21627 signal=0 exit=0 timeout=0
 **main-ctor-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0'
 ```
 
 ```text
@@ -1390,7 +1390,7 @@ RESULT child=21633 signal=0 exit=0 timeout=0
 **main-ctor-debug-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0 trace'
 ```
 
 ```text
@@ -1407,7 +1407,7 @@ Protection v1.2.0
 **main-ctor-debug-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-debug 0 0 trace-fallback'
 ```
 
 ```text
@@ -1426,7 +1426,7 @@ Protection v1.2.0
 **main-ctor-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0'
 ```
 
 ```text
@@ -1440,7 +1440,7 @@ RESULT child=21642 signal=0 exit=0 timeout=0
 **main-ctor-release-traced**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0 trace'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0 trace'
 ```
 
 ```text
@@ -1453,7 +1453,7 @@ RESULT child=21645 signal=9 exit=-1 timeout=0
 **main-ctor-release-fallback**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0 trace-fallback'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/main-ctor-release 0 0 trace-fallback'
 ```
 
 ```text
@@ -1468,7 +1468,7 @@ RESULT child=21648 signal=0 exit=127 timeout=0
 **minimal-library-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-plain.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-plain.so 0 0'
 ```
 
 ```text
@@ -1483,7 +1483,7 @@ RESULT child=21651 signal=0 exit=0 timeout=0
 **minimal-library-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-debug.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-debug.so 0 0'
 ```
 
 ```text
@@ -1498,7 +1498,7 @@ RESULT child=21654 signal=0 exit=0 timeout=0
 **minimal-library-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-release.so 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader load /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-library-release.so 0 0'
 ```
 
 ```text
@@ -1513,7 +1513,7 @@ RESULT child=21657 signal=0 exit=0 timeout=0
 **minimal-main-plain-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-plain 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-plain 0 0'
 ```
 
 ```text
@@ -1527,7 +1527,7 @@ RESULT child=21660 signal=0 exit=0 timeout=0
 **minimal-main-debug-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-debug 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-debug 0 0'
 ```
 
 ```text
@@ -1541,7 +1541,7 @@ RESULT child=21663 signal=0 exit=0 timeout=0
 **minimal-main-release-normal**
 
 ```powershell
-& 'F:/Android/Sdk/platform-tools/adb.exe' '-s' '192.168.43.102:5555' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-release 0 0'
+& '<ANDROID_SDK>/platform-tools/adb.exe' '-s' '<SERIAL>' 'shell' '/data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/entry-loader exec /data/local/tmp/ndkp-entry-b4ee9efd762f41028b130a2370c7f8e3/minimal-main-release 0 0'
 ```
 
 ```text
@@ -2132,7 +2132,7 @@ RESULT child=21666 signal=0 exit=0 timeout=0
 
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\library-debug.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\library-debug-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\library-debug.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\library-debug-roundtrip.o'
 ```
 
 ```text
@@ -2140,7 +2140,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\library-release.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\library-release-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\library-release.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\library-release-roundtrip.o'
 ```
 
 ```text
@@ -2148,7 +2148,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\jni-debug.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\jni-debug-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\jni-debug.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\jni-debug-roundtrip.o'
 ```
 
 ```text
@@ -2156,7 +2156,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\jni-release.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\jni-release-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\jni-release.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\jni-release-roundtrip.o'
 ```
 
 ```text
@@ -2164,7 +2164,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-debug.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-debug-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-debug.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-debug-roundtrip.o'
 ```
 
 ```text
@@ -2172,7 +2172,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-release.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-release-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-release.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-release-roundtrip.o'
 ```
 
 ```text
@@ -2180,7 +2180,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-ctor-debug.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-ctor-debug-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-ctor-debug.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-ctor-debug-roundtrip.o'
 ```
 
 ```text
@@ -2188,7 +2188,7 @@ exit=0
 ```
 
 ```powershell
-& 'F:\Project\android\LLVM-Patch\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-ctor-release.ll' '-o' 'F:\Project\android\LLVM-Patch\tests\main-entry\out\pass-fix-device\main-ctor-release-roundtrip.o'
+& '<REPO_ROOT>\build\bin\clang.exe' '--target=aarch64-linux-android26' '--sysroot=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\sysroot' '-resource-dir=<REPO_ROOT>\tests\main-entry\out\pass-fix-ndk\toolchains\llvm\prebuilt\windows-x86_64\lib\clang\21' '-O2' '-fPIC' '-fno-lto' '-Wall' '-Wextra' '-Werror' '-c' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-ctor-release.ll' '-o' '<REPO_ROOT>\tests\main-entry\out\pass-fix-device\main-ctor-release-roundtrip.o'
 ```
 
 ```text
@@ -2218,7 +2218,7 @@ exit=0
 ```
 
 ```powershell
-& 'git' 'apply' '--check' 'F:/Project/android/LLVM-Patch/obfuscation/llvm-20/registration.patch'
+& 'git' 'apply' '--check' '<REPO_ROOT>/obfuscation/llvm-20/registration.patch'
 ```
 
 ```text
@@ -2226,7 +2226,7 @@ exit=0
 ```
 
 ```powershell
-& 'git' 'apply' '--check' 'F:/Project/android/LLVM-Patch/obfuscation/llvm-21/registration.patch'
+& 'git' 'apply' '--check' '<REPO_ROOT>/obfuscation/llvm-21/registration.patch'
 ```
 
 ```text
@@ -2234,7 +2234,7 @@ exit=0
 ```
 
 ```powershell
-& 'C:/Program Files/Git/bin/bash.exe' 'tests/abi-smoke/run.sh' 'F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
+& 'bash' 'tests/abi-smoke/run.sh' '<REPO_ROOT>/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
 ```
 
 ```text
@@ -2247,7 +2247,7 @@ exit=0
 ```
 
 ```powershell
-& 'C:/Program Files/Git/bin/bash.exe' 'tests/string-enc/check.sh' 'F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
+& 'bash' 'tests/string-enc/check.sh' '<REPO_ROOT>/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
 ```
 
 ```text
@@ -2267,7 +2267,7 @@ exit=0
 ```
 
 ```powershell
-& 'C:/Program Files/Git/bin/bash.exe' 'tests/build-system-smoke/run.sh' 'F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
+& 'bash' 'tests/build-system-smoke/run.sh' '<REPO_ROOT>/tests/main-entry/out/pass-fix-ndk' 'windows-x86_64'
 ```
 
 ```text
@@ -2275,19 +2275,19 @@ exit=0
 -- The C compiler identification is Clang 21.0.0
 -- Detecting C compiler ABI info
 -- Detecting C compiler ABI info - done
--- Check for working C compiler: F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe - skipped
+-- Check for working C compiler: <REPO_ROOT>/tests/main-entry/out/pass-fix-ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe - skipped
 -- Detecting C compile features
 -- Detecting C compile features - done
 -- Configuring done (1.1s)
 -- Generating done (0.0s)
--- Build files have been written to: F:/Users/MissYang/AppData/Local/Temp/tmp.mOB7nHKan5/cmake
+-- Build files have been written to: <TEMP>/tmp.mOB7nHKan5/cmake
 [1/2] Building C object CMakeFiles/ndkp_build_system_smoke.dir/smoke.c.o
 [2/2] Linking C shared library libndkp_build_system_smoke.so
 [arm64-v8a] Compile        : ndkp_build_system_smoke <= smoke.c
 [arm64-v8a] SharedLibrary  : libndkp_build_system_smoke.so
-[arm64-v8a] Install        : libndkp_build_system_smoke.so => F:/Users/MissYang/AppData/Local/Temp/tmp.mOB7nHKan5/ndk-libs/arm64-v8a/libndkp_build_system_smoke.so
+[arm64-v8a] Install        : libndkp_build_system_smoke.so => <TEMP>/tmp.mOB7nHKan5/ndk-libs/arm64-v8a/libndkp_build_system_smoke.so
 [ok] CMake toolchain 与 ndk-build 均可构建 arm64-v8a
-F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk/build/../build/core/init.mk:157: Android NDK: Unsupported build environment MSYS.
+<REPO_ROOT>/tests/main-entry/out/pass-fix-ndk/build/../build/core/init.mk:157: Android NDK: Unsupported build environment MSYS.
 ```
 
 ### 未完成 / 已知限制
@@ -2308,10 +2308,10 @@ F:/Project/android/LLVM-Patch/tests/main-entry/out/pass-fix-ndk/build/../build/c
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-Set-Location 'F:/Project/android/LLVM-Patch'
+Set-Location '<REPO_ROOT>'
 $testOut = 'tests/main-entry/out/thread-helper-check-20261201'
 New-Item -ItemType Directory -Path $testOut -Force | Out-Null
-$vsEnv = & $env:ComSpec /d /c 'call "F:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" >nul && set'
+$vsEnv = & $env:ComSpec /d /c 'call "<VS_VCVARS64>" >nul && set'
 if ($LASTEXITCODE -ne 0) { throw 'vcvars64 failed' }
 foreach ($line in $vsEnv) {
   if ($line -match '^([^=]+)=(.*)$') {
@@ -2367,15 +2367,15 @@ Write-Output 'PASS all checks'
 
 ```text
 Access is denied.
-COMMAND: cl.exe @"F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201\compile.rsp"
+COMMAND: cl.exe @"<REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201\compile.rsp"
 cl: 命令行 warning D9002 :忽略未知选项“-delayload:shell32.dll”
 cl: 命令行 warning D9002 :忽略未知选项“-delayload:ole32.dll”
-COMMAND: F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201/thread_helper_check.exe F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201
-PASS Android 32: verifyModule, alloca=4 bytes, pthread_create=i32(ptr,ptr,ptr,ptr), callback=ptr(ptr)/null; F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201/thread-32.ll
-PASS Android 64: verifyModule, alloca=8 bytes, pthread_create=i32(ptr,ptr,ptr,ptr), callback=ptr(ptr)/null; F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201/thread-64.ll
-COMMAND: build/bin/clang.exe --target=armv7a-linux-androideabi21 -Werror -c F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201\thread-32.ll -o F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201\thread-32.o
+COMMAND: <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201/thread_helper_check.exe <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201
+PASS Android 32: verifyModule, alloca=4 bytes, pthread_create=i32(ptr,ptr,ptr,ptr), callback=ptr(ptr)/null; <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201/thread-32.ll
+PASS Android 64: verifyModule, alloca=8 bytes, pthread_create=i32(ptr,ptr,ptr,ptr), callback=ptr(ptr)/null; <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201/thread-64.ll
+COMMAND: build/bin/clang.exe --target=armv7a-linux-androideabi21 -Werror -c <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201\thread-32.ll -o <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201\thread-32.o
 PASS Android 32 clang IR readback/codegen exit=0
-COMMAND: build/bin/clang.exe --target=aarch64-linux-android21 -Werror -c F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201\thread-64.ll -o F:\Project\android\LLVM-Patch\tests\main-entry\out\thread-helper-check-20261201\thread-64.o
+COMMAND: build/bin/clang.exe --target=aarch64-linux-android21 -Werror -c <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201\thread-64.ll -o <REPO_ROOT>\tests\main-entry\out\thread-helper-check-20261201\thread-64.o
 PASS Android 64 clang IR readback/codegen exit=0
 PASS all checks
 ```

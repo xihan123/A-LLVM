@@ -50,8 +50,8 @@ glibc/Linux 运行期尚未验证首次 `dlopen`、最终 `dlclose` 与 fork 并
 从仓库根目录运行，每个 major 使用独立输出目录，保留失败目录，不覆盖首次失败证据：
 
 ```powershell
-python -B tests/watchdog/check.py --clang build/bin/clang.exe --ndk work/watchdog-review-ndk21 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/watchdog/out/21-final-next
-python -B tests/watchdog/check.py --clang work/build-llvm20-remediation/bin/clang.exe --ndk work/watchdog-review-ndk20 --adb F:/Android/Sdk/platform-tools/adb.exe --serial 192.168.43.102:5555 --out tests/watchdog/out/20-final-next
+python -B tests/watchdog/check.py --clang build/bin/clang.exe --ndk work/watchdog-review-ndk21 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/watchdog/out/21-final-next
+python -B tests/watchdog/check.py --clang work/build-llvm20-remediation/bin/clang.exe --ndk work/watchdog-review-ndk20 --adb <ANDROID_SDK>/platform-tools/adb.exe --serial <SERIAL> --out tests/watchdog/out/20-final-next
 ```
 
 脚本用所传 Clang 编译实际 pass 产物，使用候选 NDK 的 sysroot、resource headers 和 linker。
@@ -123,7 +123,7 @@ LLVM21 fork/status 定向40轮通过。报告为 `out/20-fork-current/report.jso
 - atfork 注册失败分支仍未注入运行期故障验证。
 - 双等待 syscall 均被策略禁止时，库无法保证即时 reap；状态7明确报告该限制，外层测试 subreaper 在宿主退出后回收。
 - 默认不修改 Yama，受权限/SELinux/已有 tracer 限制可能完全不监控；busy DSO 也不提供独立监控保证。
-- 仅在 OnePlus GM1901、API属性37、SELinux Enforcing、arm64-v8a 的 adb shell loader 中验证，
+- 仅在 Android API 37 / ARM64 测试设备、SELinux Enforcing、arm64-v8a 的 adb shell loader 中验证，
   没有真实 APK/JVM、其他 ABI 设备、glibc Linux 运行期或 vendor seccomp 矩阵。
 - API查询门禁不能排除 API31+ vendor 对允许 syscall 施加 RET_TRAP 的策略；未安装全局 SIGSYS handler。
 - 保留历史失败和当前限制，不声明通用兼容性、无性能影响或已完成最终独立复审。

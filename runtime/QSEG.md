@@ -131,7 +131,7 @@ python tests/qseg/audit_apk.py --apk <apk> --protection <protection.json> `
 ## 验证边界
 
 离线 APK、公开证书和实现仍足以恢复内容。本设计增加跨文件认证、目录解析、分段恢复和
-VM 分析步骤，不提供 APK-only 保密保证。MT 对 360 文件仅确认加载器/载荷分离，未还原其企业版算法。
+VM 分析步骤，不提供 APK-only 保密保证。对同类加固样本仅确认加载器/载荷分离，未还原其核心算法。
 
 `runtime-cache` 仅复用 variant 内的稳定 runtime 编译产物，键覆盖编译器内容、NDK 元数据、
 编译参数、证书、全部捆绑源码及头文件、sysroot 和 resource headers；复用前核对内容摘要。

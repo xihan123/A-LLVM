@@ -55,7 +55,7 @@ stdout/stderr 和实际 waitpid 状态；缺少有效前置标记、启动错误
 主机 `test_scoped_sensitive.py` 只校验生成器和双流门禁，不执行编译器或设备。
 
 正式结果为 `work/m3-scoped-p29/sol/scoped-fixture-final/build.json` 和
-`work/m3-scoped-p29/sol/scoped-device/results.json`。OnePlus 7 / API37 / ARM64 / 4 KiB
+`work/m3-scoped-p29/sol/scoped-device/results.json`。Android API 37 / ARM64 / 4 KiB 测试设备
 的 10 例全部通过：两个正例退出 0，拒写 waitpid signal=11，配对/ENOMEM/三个认证负例
 退出 127，padding 控制退出 123。观察正例四次全页扫描及真实 unmap 均完成；700003
 字节记录映射为 700416 字节、padding 为 413，203 字节块映射为 4096 字节、padding
