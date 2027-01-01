@@ -449,7 +449,7 @@ jobs:
         distribution: temurin
         java-version: "21"
 
-    - uses: android-actions/setup-android@v3
+    - uses: android-actions/setup-android@v4
       if: ${{ inputs.mode == 'build' && inputs.host == 'windows-x86_64' && steps.loc.outputs.llvm_major == '21' }}
       with:
         packages: 'platforms;android-37.0 build-tools;36.0.0 cmake;4.1.2'
